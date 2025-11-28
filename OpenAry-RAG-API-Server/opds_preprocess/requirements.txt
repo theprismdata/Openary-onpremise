@@ -17,3 +17,5 @@ minio==7.2.10
 pandas==2.2.3
 langchain==0.3.1
 langchain_community==0.3.1
+opensearch-py==2.4.2
+urllib3==2.0.7

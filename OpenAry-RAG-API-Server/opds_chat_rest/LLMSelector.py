@@ -12,9 +12,7 @@ from pydantic import BaseModel, Field
 from typing import Dict
 from typing import List
 from typing import Any
-
-from LLMIntentAnalyzer import LLMIntentAnalyzer
-
+from intent_classification.ml_intent_router import MLIntentRouter
 
 class QuestionIntent(Enum):
     ANALYTICAL = "analytical"    # 데이터 분석, 비즈니스 분석
@@ -183,73 +181,39 @@ class LLMSelector:
             # raise ValueError("No LLM models available")  # 오류 대신 경고로 처리
 
     def _classify_intent(self, question: str) -> QuestionIntent:
-        """LLM을 사용하여 질문의 의도를 분류하는 함수"""
+        """MLIntentRouter를 사용하여 질문의 의도를 분류하는 함수"""
         if self.RUN_MODE == 'LOCAL':
             return QuestionIntent.GENERAL
-        else:
-            if question == "default":
-                return QuestionIntent.GENERAL
-            classification_prompt = """아래 질문의 의도를 분석하여 가장 적절한 카테고리를 선택해주세요.
-        질문: {question}
-        카테고리는 다음과 같습니다:
-        1. ANALYTICAL (데이터 분석, 비즈니스 분석)
-           - 데이터 기반 분석이 필요한 질문
-           - 비즈니스 성과, 시장 분석 관련 질문
-           - 통계적 분석이나 트렌드 파악이 필요한 질문
+            
+        if question == "default":
+            return QuestionIntent.GENERAL
+            
+        try:
+            # MLIntentRouter 초기화 (캐싱 고려 가능)
+            router = MLIntentRouter()
+            
+            # 의도 분류 수행
+            result = router.route_intent(question)
+            
+            # 결과 매핑
+            intent_map = {
+                'analytical': QuestionIntent.ANALYTICAL,
+                'technical': QuestionIntent.TECHNICAL,
+                'reasoning': QuestionIntent.REASONING,
+                'creative': QuestionIntent.CREATIVE,
+                'general': QuestionIntent.GENERAL,
+                'file_search': QuestionIntent.GENERAL, # 파일 검색은 LLM 선택 관점에서는 General 또는 RAG용 기본 모델
+                'unknown': QuestionIntent.GENERAL
+            }
+            
+            classified_intent = intent_map.get(result.intent, QuestionIntent.GENERAL)
+            self.logger.info(f"질문 의도 분류: {question[:30]}... -> {classified_intent.value} (conf: {result.confidence:.2f})")
+            
+            return classified_intent
 
-        2. TECHNICAL (기술적 문제)
-           - 개발, 프로그래밍 관련 질문
-           - 시스템 설계, 아키텍처 관련 질문
-           - 기술적 문제 해결이나 구현 관련 질문
-
-        3. REASONING (추론, 의사결정)
-           - 복잡한 문제 해결이 필요한 질문
-           - 전략적 의사결정이 필요한 질문
-           - 인과관계 분석이나 영향 평가가 필요한 질문
-
-        4. CREATIVE (창의적 작업)
-           - 새로운 아이디어나 혁신이 필요한 질문
-           - 기획, 디자인 관련 질문
-           - 창의적인 콘텐츠 제작 관련 질문
-
-        5. GENERAL (일반적인 질문)
-           - 위 카테고리에 명확하게 속하지 않는 일반적인 질문
-        응답 형식: 카테고리 이름만 답변해주세요 (ANALYTICAL, TECHNICAL, REASONING, CREATIVE, GENERAL 중 하나)
-
-        분류 결과:"""
-            try:
-                # Gemma 대신 RemoteOllama 또는 다른 가용 모델 선택
-                # 첫 번째로 사용 가능한 모델을 사용
-                classifier_llm = None
-                if 'RemoteOllama' in self.models:
-                    classifier_llm = self.models.get('RemoteOllama')
-                elif 'OpenAI' in self.models:
-                    classifier_llm = self.models.get('OpenAI')
-                elif 'Claude' in self.models:
-                    classifier_llm = self.models.get('Claude')
-                else:
-                    classifier_llm = self.default_model
-
-                # LLM에 분류 요청
-                if classifier_llm is None:
-                    self.logger.warning("사용 가능한 분류용 LLM이 없습니다. GENERAL로 분류합니다.")
-                    return QuestionIntent.GENERAL
-                    
-                response = classifier_llm.invoke(classification_prompt.format(question=question))
-
-                # 응답에서 카테고리 추출
-                response = response.strip().upper()
-
-                # 유효한 카테고리인 경우 해당 카테고리 반환
-                for intent in QuestionIntent:
-                    if intent.value.upper() in response:
-                        return intent
-
-                return QuestionIntent.GENERAL
-
-            except Exception as e:
-                self.logger.error(f"Error in LLM intent classification: {str(e)}")
-                return QuestionIntent.GENERAL
+        except Exception as e:
+            self.logger.error(f"Error in ML intent classification: {str(e)}")
+            return QuestionIntent.GENERAL
 
     def select_llm(self, question: str) -> Optional[LLM]:
         """질문 의도에 따라 최적의 LLM 선택"""
@@ -258,24 +222,10 @@ class LLMSelector:
             if question == "default":
                 return self.default_model
 
-            # 기술적 내용 감지
-            is_technical = False
-            try:
-                intent_analyzer = LLMIntentAnalyzer(self.logger, self)
-                is_technical = intent_analyzer.is_technical_content_llm(question)
-
-                # 기술적 내용이면 Claude 선택
-                if is_technical:
-                    claude = self.models.get('Claude')
-                    if claude:
-                        self.logger.info("기술적 내용 감지: Claude 모델 선택")
-                        return claude
-            except Exception as e:
-                self.logger.error(f"기술 내용 감지 오류: {str(e)}")
-
-            # 기존 로직 계속 진행
+            # ML 기반 의도 분류 사용
             try:
                 intent = self._classify_intent(question)
+                
                 if intent == QuestionIntent.ANALYTICAL:
                     return self.models.get('OpenAI')
 

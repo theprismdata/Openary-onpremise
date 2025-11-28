@@ -1,13 +1,13 @@
-import { useState, useEffect, useCallback } from "react";
+import { Volume2, VolumeX } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
 import { useSelector } from "react-redux";
-import { sendMessage, getSessionList } from "../../services/chatService";
+import FileDashboard from "../../components/dashboard/FileDashboard";
+import { getSessionList, sendMessage } from "../../services/chatService";
+import axios from "../../utils/axios_chatapi";
 import ChatHistory from "./ChatHistory";
 import ChatMessage from "./ChatMessage";
-import MessageInput from "./MessageInput";
 import LoadingMessage from "./LoadingMessage";
-import FileDashboard from "../../components/dashboard/FileDashboard";
-import axios from "../../utils/axios_chatapi";
-import { Mic, MicOff, Volume2, VolumeX } from "lucide-react";
+import MessageInput from "./MessageInput";
 
 export default function ChatWindow() {
   const [messages, setMessages] = useState([]);
@@ -18,8 +18,6 @@ export default function ChatWindow() {
     const saved = sessionStorage.getItem("dashboardView");
     return saved ? JSON.parse(saved) : false;
   });
-  const [isListening, setIsListening] = useState(false);
-  const [transcript, setTranscript] = useState("");
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [voices, setVoices] = useState([]);
   const [selectedVoice, setSelectedVoice] = useState(null);
@@ -122,6 +120,7 @@ export default function ChatWindow() {
         let sources = [];
         let searchResults = [];
         let firstChunkReceived = false;
+        let buffer = ""; // 불완전한 JSON 라인을 저장할 버퍼
 
         while (!done) {
           const { value, done: doneReading } = await reader.read();
@@ -129,12 +128,19 @@ export default function ChatWindow() {
 
           if (done) break;
 
-          const chunk = decoder.decode(value);
-          const lines = chunk.split("\n").filter((line) => line.trim());
+          const chunk = decoder.decode(value, { stream: true });
+          buffer += chunk;
+          const lines = buffer.split("\n");
+
+          // 마지막 라인은 불완전할 수 있으므로 버퍼에 유지
+          buffer = lines.pop() || "";
 
           for (const line of lines) {
+            const trimmedLine = line.trim();
+            if (!trimmedLine) continue;
+
             try {
-              const data = JSON.parse(line);
+              const data = JSON.parse(trimmedLine);
 
               // 청크 타입에 따른 처리
               switch (data.type) {
@@ -160,9 +166,8 @@ export default function ChatWindow() {
                   // 첫 번째 청크를 받았을 때만 메시지 생성
                   if (!firstChunkReceived) {
                     firstChunkReceived = true;
-                    botMessageId = `bot-${
-                      messages.length
-                    }-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+                    botMessageId = `bot-${messages.length
+                      }-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
 
                     // 첫 청크를 받았을 때 봇 메시지 추가
                     setMessages((prev) => [
@@ -185,12 +190,12 @@ export default function ChatWindow() {
                       prev.map((msg) =>
                         msg.id === botMessageId
                           ? {
-                              ...msg,
-                              content: responseText,
-                              sources,
-                              searchResults,
-                              isComplete: false, // 스트리밍 중이므로 미완료 상태
-                            }
+                            ...msg,
+                            content: responseText,
+                            sources,
+                            searchResults,
+                            isComplete: false, // 스트리밍 중이므로 미완료 상태
+                          }
                           : msg
                       )
                     );
@@ -204,12 +209,12 @@ export default function ChatWindow() {
                       prev.map((msg) =>
                         msg.id === botMessageId
                           ? {
-                              ...msg,
-                              content: responseText,
-                              sources,
-                              searchResults,
-                              isComplete: true, // 완료 플래그 설정
-                            }
+                            ...msg,
+                            content: responseText,
+                            sources,
+                            searchResults,
+                            isComplete: true, // 완료 플래그 설정
+                          }
                           : msg
                       )
                     );
@@ -223,8 +228,40 @@ export default function ChatWindow() {
                   console.warn("Unknown chunk type:", data);
               }
             } catch (e) {
-              console.error("Failed to parse streaming chunk:", e, line);
+              // JSON 파싱 오류 - 불완전한 라인이거나 잘못된 형식일 수 있음
+              // 첫 100자만 로그에 표시하여 너무 긴 메시지 방지
+              const linePreview = line.length > 100 ? line.substring(0, 100) + "..." : line;
+              console.warn("Failed to parse streaming chunk (skipping):", e.message, linePreview);
+              // 오류를 무시하고 계속 진행 (다음 청크를 기다림)
             }
+          }
+        }
+
+        // 마지막 버퍼에 남은 데이터 처리
+        if (buffer.trim()) {
+          try {
+            const data = JSON.parse(buffer.trim());
+            // 마지막 데이터 처리 로직은 위의 switch 문과 동일하게 처리
+            if (data.type === "chunk" && data.content) {
+              responseText += data.content;
+              if (botMessageId) {
+                setMessages((prev) =>
+                  prev.map((msg) =>
+                    msg.id === botMessageId
+                      ? {
+                        ...msg,
+                        content: responseText,
+                        sources,
+                        searchResults,
+                        isComplete: false,
+                      }
+                      : msg
+                  )
+                );
+              }
+            }
+          } catch (e) {
+            console.warn("Failed to parse final buffer:", e.message);
           }
         }
 
@@ -340,63 +377,6 @@ export default function ChatWindow() {
     },
     [handleStreamingMessage]
   );
-
-  // STT 초기화
-  const recognition = useCallback(() => {
-    if ("webkitSpeechRecognition" in window) {
-      const recognition = new window.webkitSpeechRecognition();
-      recognition.continuous = false;
-      recognition.interimResults = true;
-      recognition.lang = "ko-KR";
-      return recognition;
-    }
-    return null;
-  }, []);
-
-  // STT 시작
-  const startListening = useCallback(() => {
-    if (!recognition) {
-      alert("죄송합니다. 이 브라우저는 음성 인식을 지원하지 않습니다.");
-      return;
-    }
-
-    const recognitionInstance = recognition();
-
-    recognitionInstance.onstart = () => {
-      setIsListening(true);
-      setTranscript("");
-    };
-
-    recognitionInstance.onresult = (event) => {
-      const current = event.resultIndex;
-      const transcript = event.results[current][0].transcript;
-      setTranscript(transcript);
-    };
-
-    recognitionInstance.onend = () => {
-      setIsListening(false);
-      if (transcript.trim()) {
-        handleMessageSubmit(transcript.trim());
-        setTranscript("");
-      }
-    };
-
-    recognitionInstance.onerror = (event) => {
-      console.error("Speech recognition error:", event.error);
-      setIsListening(false);
-    };
-
-    recognitionInstance.start();
-  }, [recognition, handleMessageSubmit, transcript]);
-
-  // STT 중지
-  const stopListening = useCallback(() => {
-    if (recognition) {
-      const recognitionInstance = recognition();
-      recognitionInstance.stop();
-      setIsListening(false);
-    }
-  }, [recognition]);
 
   // TTS 실행
   const speak = useCallback(
@@ -548,11 +528,10 @@ export default function ChatWindow() {
       {message.type === "bot" && (
         <button
           onClick={() => speak(message.content)}
-          className={`p-2 rounded-full ${
-            isSpeaking
-              ? "bg-red-500 hover:bg-red-600"
-              : "bg-gray-200 hover:bg-gray-300"
-          }`}
+          className={`p-2 rounded-full ${isSpeaking
+            ? "bg-red-500 hover:bg-red-600"
+            : "bg-gray-200 hover:bg-gray-300"
+            }`}
         >
           {isSpeaking ? (
             <VolumeX className="w-4 h-4 text-white" />
@@ -587,26 +566,10 @@ export default function ChatWindow() {
             </div>
 
             <div className="border-t border-gray-200 flex items-center">
-              <button
-                onClick={isListening ? stopListening : startListening}
-                className={`p-2 mx-2 rounded-full ${
-                  isListening
-                    ? "bg-red-500 hover:bg-red-600"
-                    : "bg-blue-500 hover:bg-blue-600"
-                }`}
-              >
-                {isListening ? (
-                  <MicOff className="w-5 h-5 text-white" />
-                ) : (
-                  <Mic className="w-5 h-5 text-white" />
-                )}
-              </button>
-
               <div className="flex-1">
                 <MessageInput
                   onSendMessage={handleMessageSubmit}
                   isLoading={isLoading}
-                  transcript={transcript}
                 />
               </div>
             </div>

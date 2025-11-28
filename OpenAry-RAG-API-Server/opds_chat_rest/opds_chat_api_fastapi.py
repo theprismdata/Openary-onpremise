@@ -46,7 +46,7 @@ from langchain_openai import OpenAI
 from fastapi.responses import StreamingResponse
 import logging
 from mecab import MeCab
-from LLMIntentAnalyzer import LLMIntentAnalyzer
+from intent_classification.ml_intent_router import MLIntentRouter
 from question_classifier import QuestionClassifier
 from LLMSelector import LLMSelector
 import urllib3
@@ -1142,7 +1142,7 @@ class HybridResponseStreamer:
         self.agent_file_results = []
         self.rag_confidence = 0.0
         self.agent_confidence = 0.0
-        self.intent_analyzer = LLMIntentAnalyzer(logger, llm_selector)
+        self.intent_router = MLIntentRouter()
         self.question_classifier = QuestionClassifier(llm_selector, logger)
 
     def initialize(self):
@@ -1208,11 +1208,29 @@ class HybridResponseStreamer:
     def _is_technical_content(self, question):
         """
         기술적 내용(코드, SQL 등)인지 확인
-        LLMIntentAnalyzer를 사용하여 분석
+        간단한 키워드 및 정규식 기반 탐지 (LLM 사용 X)
         """
         try:
-            # 이미 intent_analyzer가 초기화되어 있으므로 바로 사용
-            return self.intent_analyzer.is_technical_content_llm(question)
+            # 키워드 기반 감지
+            tech_keywords = ["코드", "프로그래밍", "sql", "쿼리", "docker", "컨테이너",
+                             "함수", "메서드", "클래스", "알고리즘", "api", "데이터베이스",
+                             "스크립트", "python", "javascript", "java", "c++", "html", "css"]
+
+            code_patterns = [
+                re.compile(r'def\s+\w+\s*\('),  # Python 함수 정의
+                re.compile(r'SELECT\s+.+\s+FROM', re.IGNORECASE),  # SQL 쿼리
+                re.compile(r'CREATE\s+TABLE', re.IGNORECASE),  # SQL 테이블 생성
+                re.compile(r'FROM\s+\w+\s+WHERE', re.IGNORECASE),  # SQL 조건절
+                re.compile(r'docker\s+run', re.IGNORECASE),  # Docker 실행 명령
+                re.compile(r'class\s+\w+\s*[({:]'),  # 클래스 정의
+                re.compile(r'function\s+\w+\s*\(')  # JavaScript 함수
+            ]
+            
+            is_technical = any(keyword in question.lower() for keyword in tech_keywords)
+            has_code_pattern = any(pattern.search(question) for pattern in code_patterns)
+            
+            return is_technical or has_code_pattern
+            
         except Exception as e:
             self.logger.error(f"기술 내용 감지 오류: {str(e)}")
             return False
@@ -1277,57 +1295,101 @@ class HybridResponseStreamer:
             return []
 
     def search_opensearch(self, query_text, limit=5):
-        """OpenSearch 검색"""
+        """
+        OpenSearch BM25 기반 텍스트 인덱스 검색
+        
+        특징:
+        - BM25 알고리즘을 사용한 전문 검색(Full-Text Search)
+        - multi_match: 여러 필드에서 동시 검색 (text, source)
+        - match_phrase: 구문 일치 검색으로 정확도 향상
+        - match: 일반 텍스트 매칭
+        - fuzziness: 오타 허용 검색
+        
+        효과:
+        - 빠른 검색 속도: 역색인 기반 검색
+        - 키워드 기반 정확도: 텍스트 유사도 기반 랭킹
+        - 한국어 형태소 분석 지원
+        
+        작성자: theprismdata@gmail.com
+        """
         try:
             opensearch_client = get_opensearch_client()
             if not opensearch_client:
                 logger.warning("OpenSearch 클라이언트를 사용할 수 없습니다.")
                 return []
             
-            # 임베딩 벡터 생성
-            query_vector = embedding_model.embed_query(query_text)
-            
             # 인덱스명 생성 (사용자 코드 기반)
             index_name = f"user_code_{self.user_code.lower()}"
             
-            # script_score를 사용한 벡터 검색 (더 호환성 있는 방법)
+            # BM25 기반 텍스트 인덱스 검색 (벡터 검색 제거)
+            # 작성자: theprismdata@gmail.com
             search_body = {
-                    "size": limit,
-                    "query": {
-                        "knn": {
-                            "vector": {
-                                "vector": query_vector,
-                                "k": 50
+                "size": limit,
+                "query": {
+                    "bool": {
+                        "should": [
+                            {
+                                "multi_match": {
+                                    "query": query_text,
+                                    "fields": ["text^2", "source"],
+                                    "type": "best_fields",
+                                    "fuzziness": "AUTO",
+                                    "minimum_should_match": "50%"
+                                }
+                            },
+                            {
+                                "match_phrase": {
+                                    "text": {
+                                        "query": query_text,
+                                        "boost": 3.0
+                                    }
+                                }
+                            },
+                            {
+                                "match": {
+                                    "text": {
+                                        "query": query_text,
+                                        "boost": 1.5
+                                    }
+                                }
                             }
-                        }
+                        ],
+                        "minimum_should_match": 1
                     }
-                }
+                },
+                "min_score": 0.5  # 최소 스코어 임계값
+            }
             
             response = opensearch_client.search(
                 index=index_name,
                 body=search_body
             )
+            
             logger.debug(f"OpenSearch index {index_name} 검색 결과: {len(response['hits']['hits'])}")
 
             results = []
+            seen_doc_ids = set()  # 중복 제거를 위한 집합
+            
             for hit in response['hits']['hits']:
-                # script_score 결과는 1.0을 더한 값이므로 1.0을 빼서 정규화
                 raw_score = hit['_score']
+                doc_id = hit['_source'].get('doc_id', '')
                 
-                if raw_score >= 0.5:  # 임계값
+                # 중복 제거 및 임계값 체크
+                if doc_id not in seen_doc_ids and raw_score >= 0.5:
+                    seen_doc_ids.add(doc_id)
                     results.append({
                         "source": hit['_source'].get('source', ''),
                         "text": hit['_source'].get('text', ''),
                         "similarity": raw_score,
                         "db_type": "opensearch",
-                        "doc_id": hit['_source'].get('doc_id', ''),
+                        "doc_id": doc_id,
                         "raw_score": raw_score
                     })
             
             # 유사도 기준으로 정렬
             results.sort(key=lambda x: x['similarity'], reverse=True)
             
-            logger.debug(f"OpenSearch 검색 결과: {len(results)}개")
+            logger.debug(f"OpenSearch BM25 인덱스 검색 결과: {len(results)}개")
             return results[:limit]  # 최종 결과 수 제한
             
         except Exception as e:
@@ -1368,6 +1430,59 @@ class HybridResponseStreamer:
         except Exception as e:
             logger.error(f"Qdrant 검색 오류: {str(e)}")
             return []
+
+    def filter_by_keywords(self, question, search_results):
+        """
+        키워드 매칭으로 관련성 필터링
+        작성자: theprismdata@gmail.com
+        """
+        if not search_results:
+            return []
+        
+        # MeCab으로 질문에서 핵심 명사 추출
+        key_nouns = analyze_korean_text(question, pos_filter=['NNG', 'NNP'], mecab_tagger=mecab_tagger)
+        keywords = set(key_nouns.split()) if key_nouns else set()
+        
+        if not keywords:
+            logger.debug("추출된 키워드 없음, 필터링 건너뜀")
+            return search_results
+        
+        logger.debug(f"추출된 키워드: {keywords}")
+        
+        filtered_results = []
+        for result in search_results:
+            # 검색 결과 텍스트에서 키워드 매칭
+            result_text = result['text'].lower()
+            matched_keywords = sum(1 for kw in keywords if kw.lower() in result_text)
+            
+            # 최소 20% 이상의 키워드가 매칭되어야 함 (임계값 낮춤)
+            match_rate = matched_keywords / len(keywords) if len(keywords) > 0 else 0
+            
+            if match_rate >= 0.2 or result['similarity'] > 0.7:  # 높은 유사도는 키워드 없어도 통과
+                result['keyword_match_rate'] = match_rate
+                filtered_results.append(result)
+                logger.debug(f"  필터 통과: {result['source'][:50]}... (매칭률: {match_rate:.2%})")
+            else:
+                logger.debug(f"  필터 제외: {result['source'][:50]}... (매칭률: {match_rate:.2%})")
+        
+        return filtered_results
+
+    def adjust_confidence_by_relevance(self):
+        """
+        검색 결과 관련성에 따라 신뢰도 조정
+        작성자: theprismdata@gmail.com
+        """
+        if len(self.related_docs) == 0:
+            # 관련 문서가 없으면 RAG 신뢰도 낮춤
+            self.rag_confidence = 0.1
+            self.agent_confidence = min(0.95, self.agent_confidence + 0.2)
+            logger.debug("관련 문서 없음: Agent 신뢰도 증가")
+        
+        elif self.rag_confidence < 0.5:
+            # RAG 신뢰도가 낮으면 Agent 신뢰도 증가
+            boost = 0.15 if self.rag_confidence < 0.3 else 0.1
+            self.agent_confidence = min(0.95, self.agent_confidence + boost)
+            logger.debug(f"RAG 신뢰도 낮음({self.rag_confidence:.2f}): Agent 신뢰도 +{boost:.2f}")
 
     def ensemble_search_results(self, pgvector_results, opensearch_results, qdrant_results):
         """검색 결과 앙상블"""
@@ -1493,29 +1608,49 @@ class HybridResponseStreamer:
             pgvector_results, opensearch_results, qdrant_results
         )
 
+        # 키워드 기반 필터링 적용
+        logger.debug("5. 키워드 기반 관련성 필터링 시작")
+        filtered_results = self.filter_by_keywords(self.rqa.question, ensemble_results)
+        
         # 결과 처리
         self.rag_sources = []
         self.related_docs = []
 
-        for result in ensemble_results:
+        for result in filtered_results:
             if result["similarity"] > 0.45:  # 최종 유사도 임계값
                 if result["source"] not in self.rag_sources:
                     self.rag_sources.append(result["source"])
                     self.related_docs.append(result["text"])
-                    logger.debug(f"선택된 문서: {result['source']}, 점수: {result['similarity']:.4f}, DB: {result['db_sources']}")
+                    keyword_match = result.get('keyword_match_rate', 0)
+                    logger.debug(f"선택된 문서: {result['source']}, 점수: {result['similarity']:.4f}, 키워드 매칭: {keyword_match:.2%}, DB: {result['db_sources']}")
 
         # RAG 신뢰도 계산
         if len(self.related_docs) > 0:
             # 앙상블 결과의 평균 점수 기반 신뢰도
-            avg_score = sum(r["similarity"] for r in ensemble_results[:len(self.related_docs)]) / len(self.related_docs)
+            avg_score = sum(r["similarity"] for r in filtered_results[:len(self.related_docs)]) / len(self.related_docs)
             
             # 여러 DB에서 발견된 문서가 많을수록 신뢰도 증가
-            multi_db_count = sum(1 for r in ensemble_results[:len(self.related_docs)] if r["db_count"] > 1)
+            multi_db_count = sum(1 for r in filtered_results[:len(self.related_docs)] if r.get("db_count", 1) > 1)
             multi_db_bonus = multi_db_count * 0.1
             
-            self.rag_confidence = min(0.95, avg_score * 0.6 + 0.2 + multi_db_bonus)
+            # 키워드 매칭률 기반 신뢰도 보정
+            avg_keyword_match = sum(r.get('keyword_match_rate', 0) for r in filtered_results[:len(self.related_docs)]) / len(self.related_docs)
+            keyword_bonus = avg_keyword_match * 0.15
+            
+            self.rag_confidence = min(0.95, avg_score * 0.5 + 0.15 + multi_db_bonus + keyword_bonus)
+            
+            # 신뢰도가 너무 낮으면 검색 결과 제거
+            # 작성자: theprismdata@gmail.com
+            if self.rag_confidence < 0.4 or avg_keyword_match < 0.25:
+                logger.warning(f"검색 결과 관련성 부족 (신뢰도: {self.rag_confidence:.2f}, 키워드 매칭: {avg_keyword_match:.2%}) - 검색 결과 제거")
+                self.rag_sources = []
+                self.related_docs = []
+                self.rag_confidence = 0.1
         else:
             self.rag_confidence = 0.1
+
+        # 관련성에 따른 신뢰도 조정
+        self.adjust_confidence_by_relevance()
 
         logger.debug(f"순차 앙상블 검색 완료: 소스 {len(self.rag_sources)}개, 신뢰도 {self.rag_confidence:.2f}")
 
@@ -1923,6 +2058,17 @@ class HybridResponseStreamer:
         logger.debug(f"최종 선택된 응답 방식: {response_mode}")
         return response_mode
 
+    def generate_low_confidence_notice(self):
+        """
+        낮은 신뢰도 안내 메시지 생성
+        작성자: theprismdata@gmail.com
+        """
+        if len(self.related_docs) == 0 and len(self.agent_search_results) > 0:
+            return "\n⚠️ **안내**: 내부 문서에서 관련 정보를 찾지 못했습니다. 외부 검색 결과로 답변합니다.\n\n"
+        elif len(self.related_docs) == 0 and len(self.agent_search_results) == 0:
+            return "\n⚠️ **안내**: 관련 정보를 찾지 못했습니다. 일반적인 지식을 바탕으로 답변합니다.\n\n"
+        return ""
+
     def get_file_by_name(self, filename: str, files: list = None) -> dict:
         """
         파일명으로 파일 정보를 가져옵니다.
@@ -2191,70 +2337,14 @@ class HybridResponseStreamer:
         try:
             # 사용자 검증
             if not self.initialize():
-                yield json.dumps({"error": "사용자 검증 실패", "type": "error"}) + "\n"
+                yield json.dumps({"error": "사용자 검증 실패", "type": "error"}, ensure_ascii=False) + "\n"
                 return
 
             # MongoDB 설정
             llm_chat_history_db, user_sessions_coll = self.setup_mongodb()
 
             # 세션 ID 전송
-            yield json.dumps({"session_id": self.session_id, "type": "session"}) + "\n"
-
-            # 사용자 파일 목록 조회
-            user_files = self.get_user_files()
-
-            # 특수 응답 플래그 및 내용 변수 초기화
-            special_response = None
-            is_file_list_request = False
-            is_specific_file_request = False
-
-            # Tool 기반 파일 요청 감지
-            try:
-                file_detection_result = detect_file_request(self.rqa.question, self.user_code)
-                detection_data = json.loads(file_detection_result)
-                
-                if detection_data.get("is_file_related", False):
-                    request_type = detection_data.get("request_type", "")
-                    
-                    if request_type == "file_list":
-                        logger.debug("파일 목록 요청 감지됨 (Tool 기반)")
-                        special_response = self.generate_file_list_response(user_files)
-                        is_file_list_request = True
-                        
-                    elif request_type == "specific_file":
-                        file_name = detection_data.get("file_name", "")
-                        file_request_type = detection_data.get("file_request_type", "정보")
-                        
-                        # Tool을 사용하여 특정 파일 정보 가져오기
-                        file_info_result = get_specific_file_info(self.user_code, file_name)
-                        file_info_data = json.loads(file_info_result)
-                        
-                        if "error" not in file_info_data:
-                            logger.debug(f"특정 파일 요청 감지: {file_name}, 요청 유형: {file_request_type} (Tool 기반)")
-                            special_response = self.generate_specific_file_response(file_info_data, file_request_type)
-                            is_specific_file_request = True
-                        else:
-                            logger.warning(f"파일 정보 조회 실패: {file_info_data.get('error', 'Unknown error')}")
-                            
-            except Exception as e:
-                logger.error(f"Tool 기반 파일 감지 중 오류: {str(e)}")
-                # 기존 방식으로 폴백
-                if self.intent_analyzer.is_file_list_request(self.rqa.question):
-                    logger.debug("파일 목록 요청 감지됨 (폴백)")
-                    special_response = self.generate_file_list_response(user_files)
-                    is_file_list_request = True
-                elif user_files:
-                    specific_file_request = self.intent_analyzer.get_specific_file_info(
-                        self.rqa.question, user_files
-                    )
-                    if specific_file_request.get("is_specific_file", False):
-                        file_name = specific_file_request.get("file_name", "")
-                        request_type = specific_file_request.get("request_type", "정보")
-                        file_info = self.get_file_by_name(file_name, user_files)
-                        if file_info:
-                            logger.debug(f"특정 파일 요청 감지: {file_name}, 요청 유형: {request_type} (폴백)")
-                            special_response = self.generate_specific_file_response(file_info, request_type)
-                            is_specific_file_request = True
+            yield json.dumps({"session_id": self.session_id, "type": "session"}, ensure_ascii=False) + "\n"
 
             # 대화 기록 가져오기
             mongochat_history = MongoDBChatMessageHistory(
@@ -2278,62 +2368,80 @@ class HybridResponseStreamer:
                 "content": "🔄 정보를 수집 중입니다...\n",
                 "type": "chunk",
                 "method": "hybrid"
-            }) + "\n"
+            }, ensure_ascii=False) + "\n"
 
             # 1단계: RAG와 Agent 검색을 순차적으로 실행 (모든 경우에 수행)
             self.execute_searches()
+            
+            # 낮은 신뢰도 안내 메시지 생성
+            low_confidence_notice = self.generate_low_confidence_notice()
+            if low_confidence_notice:
+                yield json.dumps({
+                    "content": low_confidence_notice,
+                    "type": "chunk",
+                    "method": "notice"
+                }, ensure_ascii=False) + "\n"
 
             # 검색 소스 메타데이터 전송
+            formatted_rag_sources = []
+            for i, source in enumerate(self.rag_sources):
+                text_content = self.related_docs[i] if i < len(self.related_docs) else ""
+                formatted_rag_sources.append({
+                    "source": source,
+                    "text": text_content
+                })
+
             yield json.dumps({
-                "sources": self.rag_sources,
+                "sources": formatted_rag_sources,
                 "search_results": self.agent_search_results,
                 "type": "metadata"
-            }) + "\n"
+            }, ensure_ascii=False) + "\n"
 
-            # 특수 케이스 처리 - 파일 목록이나 특정 파일 응답이 있는 경우
-            if is_file_list_request or is_specific_file_request:
-                # 특수 응답 스트리밍
-                for chunk in special_response.split("\n"):
-                    if chunk:
-                        yield json.dumps({"content": chunk + "\n", "type": "chunk"}) + "\n"
-
-                # 에이전트 검색 결과가 있으면 추가 정보 제공
-                if self.agent_search_results and len(self.agent_search_results) > 0:
-                    yield json.dumps({
-                        "content": "\n\n## 🔍 관련 외부 정보\n\n",
-                        "type": "chunk"
-                    }) + "\n"
-
-                    # 에이전트 기반 정보 생성 및 스트리밍
-                    formatted_search_results = self._format_search_results(self.agent_search_results)
-                    prompt = ChatPromptTemplate.from_messages([
-                        ("system", f"""당신은 파일 정보와 관련된 추가 정보를 제공하는 어시스턴트입니다. 
-                        사용자의 질문 '{self.rqa.question}'에 대해 파일 정보를 이미 제공했습니다.
-                        이제 관련된 외부 검색 결과를 기반으로 추가 정보나 맥락을 간결하게 제공해 주세요.
-                        파일 내용이나 정보를 반복하지 말고, 확장된 맥락이나 관련 최신 정보만 제공하세요."""),
-                        ("human", f"외부 검색 결과: {formatted_search_results}")
-                    ])
-
-                    agent_response = ""
-                    messages = prompt.format_messages(
-                            question=self.rqa.question,
-                            search_results=formatted_search_results
-                    )
-                    for chunk in selected_llm.stream(messages):
-                        content = chunk.content if hasattr(chunk, 'content') else str(chunk)
-                        agent_response += content
-                        yield json.dumps({"content": content, "type": "chunk"}) + "\n"
-
-                    # MongoDB에 특수 응답 + 에이전트 응답 저장
-                    full_response = special_response + "\n\n## 관련 외부 정보\n\n" + agent_response
-                    self.save_to_mongodb(user_sessions_coll, full_response)
-                else:
-                    # 에이전트 검색 결과가 없으면 특수 응답만 저장
-                    self.save_to_mongodb(user_sessions_coll, special_response)
-
-                # 완료 시그널
-                yield json.dumps({"type": "done"}) + "\n"
-                return
+            # 특수 케이스 처리 - 특정 파일 응답이 있는 경우 (파일 목록 제외)
+            # if is_specific_file_request:
+            #     # 특수 응답 스트리밍
+            #     for chunk in special_response.split("\n"):
+            #         if chunk:
+            #             yield json.dumps({"content": chunk + "\n", "type": "chunk"}, ensure_ascii=False) + "\n"
+            #
+            #     # 에이전트 검색 결과가 있으면 추가 정보 제공
+            #     if self.agent_search_results and len(self.agent_search_results) > 0:
+            #         yield json.dumps({
+            #             "content": "\n\n## 🔍 관련 외부 정보\n\n",
+            #             "type": "chunk"
+            #         }, ensure_ascii=False) + "\n"
+            #
+            #         # 에이전트 기반 정보 생성 및 스트리밍
+            #         formatted_search_results = self._format_search_results(self.agent_search_results)
+            #         prompt = ChatPromptTemplate.from_messages([
+            #             ("system", f"""당신은 파일 정보와 관련된 추가 정보를 제공하는 어시스턴트입니다. 
+            #             사용자의 질문 '{self.rqa.question}'에 대해 파일 정보를 이미 제공했습니다.
+            #             이제 관련된 외부 검색 결과를 기반으로 추가 정보나 맥락을 간결하게 제공해 주세요.
+            #             파일 내용이나 정보를 반복하지 말고, 확장된 맥락이나 관련 최신 정보만 제공하세요."""),
+            #             ("human", f"외부 검색 결과: {formatted_search_results}")
+            #         ])
+            #
+            #         agent_response = ""
+            #         messages = prompt.format_messages(
+            #                 question=self.rqa.question,
+            #                 search_results=formatted_search_results
+            #         )
+            #         for chunk in selected_llm.stream(messages):
+            #             content = chunk.content if hasattr(chunk, 'content') else str(chunk)
+            #             agent_response += content
+            #             yield json.dumps({"content": content, "type": "chunk"}, ensure_ascii=False) + "\n"
+            #
+            #         # MongoDB에 특수 응답 + 에이전트 응답 저장
+            #         full_response = special_response + "\n\n## 관련 외부 정보\n\n" + agent_response
+            #         self.save_to_mongodb(user_sessions_coll, full_response)
+            #     else:
+            #         # 에이전트 검색 결과가 없으면 특수 응답만 저장
+            #         self.save_to_mongodb(user_sessions_coll, special_response)
+            #
+            #     # 완료 시그널
+            #     yield json.dumps({"type": "done"}, ensure_ascii=False) + "\n"
+            #     return
+            pass # 특수 케이스 처리 비활성화
 
             # 일반 질문에 대한 처리 - 기존 코드대로 진행
             # 최적의 응답 방식 결정
@@ -2353,7 +2461,7 @@ class HybridResponseStreamer:
                         "content": "💡 내부 문서를 기반으로 답변합니다...\n\n",
                         "type": "chunk",
                         "method": "rag"
-                    }) + "\n"
+                    }, ensure_ascii=False) + "\n"
 
                     # 응답 스트리밍
                     messages = prompt.format_messages(
@@ -2364,7 +2472,7 @@ class HybridResponseStreamer:
                     for chunk in selected_llm.stream(messages):
                         content = chunk.content if hasattr(chunk, 'content') else str(chunk)
                         full_response += content
-                        yield json.dumps({"content": content, "type": "chunk", "method": "rag"}) + "\n"
+                        yield json.dumps({"content": content, "type": "chunk", "method": "rag"}, ensure_ascii=False) + "\n"
                 else:
                     # 관련 문서가 없는 경우 간단한 프롬프트 사용
                     prompt = ChatPromptTemplate.from_messages([
@@ -2380,7 +2488,7 @@ class HybridResponseStreamer:
                     for chunk in selected_llm.stream(messages):
                         content = chunk.content if hasattr(chunk, 'content') else str(chunk)
                         full_response += content
-                        yield json.dumps({"content": content, "type": "chunk", "method": "rag"}) + "\n"
+                        yield json.dumps({"content": content, "type": "chunk", "method": "rag"}, ensure_ascii=False) + "\n"
 
                 # MongoDB에 RAG 응답 저장
                 self.save_to_mongodb(user_sessions_coll, full_response, "rag")
@@ -2412,7 +2520,7 @@ class HybridResponseStreamer:
                         "content": file_response,
                         "type": "chunk",
                         "method": "agent"
-                    }) + "\n"
+                    }, ensure_ascii=False) + "\n"
                     full_response += file_response
                 
                 prompt = self.get_agent_prompt_template(llm_type)
@@ -2422,7 +2530,7 @@ class HybridResponseStreamer:
                     "content": "🔍 외부 검색 결과를 기반으로 답변합니다...\n\n",
                     "type": "chunk",
                     "method": "agent"
-                }) + "\n"
+                }, ensure_ascii=False) + "\n"
 
                 # 응답 스트리밍
                 for chunk in selected_llm.stream(prompt.format(
@@ -2432,7 +2540,7 @@ class HybridResponseStreamer:
                 )):
                     content = chunk.content if hasattr(chunk, 'content') else str(chunk)
                     full_response += content
-                    yield json.dumps({"content": content, "type": "chunk", "method": "agent"}) + "\n"
+                    yield json.dumps({"content": content, "type": "chunk", "method": "agent"}, ensure_ascii=False) + "\n"
 
                 # MongoDB에 Agent 응답 저장
                 self.save_to_mongodb(user_sessions_coll, full_response, "agent")
@@ -2448,7 +2556,7 @@ class HybridResponseStreamer:
                     "content": "🔄 내부 문서와 외부 검색 결과를 모두 활용하여 답변합니다...\n\n",
                     "type": "chunk",
                     "method": "hybrid"
-                }) + "\n"
+                }, ensure_ascii=False) + "\n"
 
                 response = ""
                 try:
@@ -2460,7 +2568,7 @@ class HybridResponseStreamer:
                     )):
                         content = chunk.content if hasattr(chunk, 'content') else str(chunk)
                         full_response += content
-                        yield json.dumps({"content": content, "type": "chunk", "method": "hybrid"}) + "\n"
+                        yield json.dumps({"content": content, "type": "chunk", "method": "hybrid"}, ensure_ascii=False) + "\n"
                 except Exception as e:
                     logger.error(f"LLM 호출 중 오류: {str(e)}")
                     response = "하이브리드 응답 생성 중 오류가 발생했습니다."
@@ -2468,11 +2576,11 @@ class HybridResponseStreamer:
                 self.save_to_mongodb(user_sessions_coll, full_response, "hybrid")
 
             # 완료 시그널
-            yield json.dumps({"type": "done"}) + "\n"
+            yield json.dumps({"type": "done"}, ensure_ascii=False) + "\n"
 
         except Exception as e:
             logger.error(f"하이브리드 응답 생성 중 오류: {str(e)}")
-            yield json.dumps({"error": str(e), "type": "error"}) + "\n"
+            yield json.dumps({"error": str(e), "type": "error"}, ensure_ascii=False) + "\n"
 
         finally:
             self.cleanup()

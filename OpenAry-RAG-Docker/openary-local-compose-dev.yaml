@@ -1,0 +1,270 @@
+services:
+  # Redis Stack
+  redis-stack:
+    image: redis/redis-stack-server:latest
+    container_name: redis-stack
+    ports:
+      - "6379:6379"
+    environment:
+      - TZ=Asia/Seoul
+    deploy:
+      resources:
+        limits:
+          cpus: '0.2'
+          memory: 256M
+        reservations:
+          cpus: '0.1'
+          memory: 128M
+    restart: always
+    networks:
+      - openary_network
+
+  # RabbitMQ Message Queue
+  opds-rabbit-mq:
+    image: rabbitmq:3-management-alpine
+    container_name: opds-rabbit-mq
+    ports:
+      - "5672:5672"    # AMQP protocol port
+      - "15672:15672"  # Management UI port
+    environment:
+      - RABBITMQ_DEFAULT_USER=opds
+      - RABBITMQ_DEFAULT_PASS=opds_pass
+      - TZ=Asia/Seoul
+    volumes:
+      - C:/temp/rabbitmq_data:/var/lib/rabbitmq
+    restart: unless-stopped
+    networks:
+      - openary_network
+
+  # MinIO Object Storage
+  opds-minio:
+    image: minio/minio
+    container_name: opds-minio
+    ports:
+      - "9010:9000"    # API port
+      - "9011:9001"    # Console port
+    environment:
+      - MINIO_ROOT_USER=opds
+      - MINIO_ROOT_PASSWORD=opds_pass
+      - TZ=Asia/Seoul
+    command: minio server --console-address ":9001" /data
+    volumes:
+      - C:/temp/minio_data:/data
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 1G
+        reservations:
+          cpus: '0.1'
+          memory: 256M
+    restart: unless-stopped
+    networks:
+      - openary_network
+
+  mariadb:
+    image: mariadb:latest
+    container_name: mariadb
+    environment:
+      - MYSQL_ROOT_PASSWORD=openary
+      - MYSQL_USER=genai
+      - MYSQL_PASSWORD=openary
+      - MYSQL_DATABASE=llm_dev
+      - TZ=Asia/Seoul
+    ports:
+      - "3306:3306"
+    volumes:
+      - C:/temp/mariadb_data:/var/lib/mysql
+      - ./mariadb_init:/docker-entrypoint-initdb.d
+    restart: unless-stopped
+    networks:
+      - openary_network
+
+  postgres:
+    image: ankane/pgvector:latest
+    container_name: pgvector
+    environment:
+      - POSTGRES_USER=genai
+      - POSTGRES_PASSWORD=openary
+      - POSTGRES_DB=genai_svc_dev
+      - TZ=Asia/Seoul
+    ports:
+      - "5432:5432"
+    volumes:
+      - C:/temp/pgdata:/var/lib/postgresql/data
+      - ./pgvector_init:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U genai -d genai_svc_dev"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - openary_network
+
+  mongodb:
+    image: mongo:latest
+    container_name: mongodb
+    environment:
+      - MONGO_INITDB_ROOT_USERNAME=genai
+      - MONGO_INITDB_ROOT_PASSWORD=openary
+      - MONGO_INITDB_DATABASE=genai_svc_dev
+      - TZ=Asia/Seoul
+    ports:
+      - "27017:27017"
+    volumes:
+      - C:/temp/mongodb_data:/data/db
+      - ./mongo_init/mongo-init.js:/docker-entrypoint-initdb.d/mongo-init.js:ro
+    command: mongod --auth
+    healthcheck:
+      test: echo 'db.runCommand("ping").ok' | mongosh localhost:27017/genai_svc_dev --quiet
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+    networks:
+      - openary_network
+
+  # Qdrant Vector Database
+  qdrant:
+    image: qdrant/qdrant:v1.7.4
+    container_name: qdrant
+    ports:
+      - "6333:6333"    # HTTP API port
+      - "6334:6334"    # gRPC port
+    volumes:
+      - C:/temp/qdrant_data:/qdrant/storage
+    environment:
+      - TZ=Asia/Seoul
+      - QDRANT__LOG_LEVEL=INFO
+      - QDRANT__SERVICE__HOST=0.0.0.0
+      - QDRANT__SERVICE__HTTP_PORT=6333
+      - QDRANT__SERVICE__GRPC_PORT=6334
+      - QDRANT__STORAGE__STORAGE_PATH=/qdrant/storage
+      - QDRANT__STORAGE__OPTIMIZERS_CONFIG__DEFAULT_SEGMENT_NUMBER=2
+      - QDRANT__STORAGE__OPTIMIZERS_CONFIG__MEMMAP_THRESHOLD=20000
+      - QDRANT__STORAGE__HNSW_CONFIG__ON_DISK=true
+      - QDRANT__STORAGE__HNSW_CONFIG__M=16
+      - QDRANT__STORAGE__HNSW_CONFIG__EF_CONSTRUCT=100
+      - QDRANT__SERVICE__API_KEY=qdrant_api_admin
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 4G
+        reservations:
+          cpus: '0.5'
+          memory: 1G
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:6333/healthz"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+    networks:
+      - openary_network
+
+  # OpenSearch
+  opensearch:
+    image: opensearchproject/opensearch:2.11.1
+    container_name: opensearch
+    environment:
+      - cluster.name=opensearch-cluster
+      - node.name=opensearch-node1
+      - discovery.type=single-node
+      - bootstrap.memory_lock=true
+      - "OPENSEARCH_JAVA_OPTS=-Xms1g -Xmx1g"
+      - "DISABLE_INSTALL_DEMO_CONFIG=false"
+      - "DISABLE_SECURITY_PLUGIN=false"
+      - "OPENSEARCH_INITIAL_ADMIN_PASSWORD=admin"
+      - network.host=0.0.0.0
+      - http.port=9200
+      - plugins.security.ssl.http.enabled=true
+      - plugins.security.allow_unsafe_democertificates=true
+      - plugins.security.allow_default_init_securityindex=true
+      - TZ=Asia/Seoul
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      nofile:
+        soft: 65536
+        hard: 65536
+    ports:
+      - "9200:9200"    # REST API port (K8s에서 30000으로 매핑됨)
+      - "9600:9600"    # Performance Analyzer port
+    volumes:
+      - C:/temp/opensearch_data:/usr/share/opensearch/data
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 2G
+        reservations:
+          cpus: '0.5'
+          memory: 1G
+    healthcheck:
+      test: ["CMD", "curl", "-k", "-u", "admin:admin", "https://localhost:9200/_cluster/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    restart: unless-stopped
+    networks:
+      - openary_network
+
+  # OpenSearch Dashboards
+  opensearch-dashboards:
+    image: opensearchproject/opensearch-dashboards:2.11.1
+    container_name: opensearch-dashboards
+    ports:
+      - "5601:5601"    # Dashboard port
+    environment:
+      - OPENSEARCH_HOSTS=["https://opensearch:9200"]
+      - DISABLE_SECURITY_DASHBOARDS_PLUGIN=false
+      - OPENSEARCH_USERNAME=admin
+      - OPENSEARCH_PASSWORD=admin
+      - OPENSEARCH_SSL_VERIFICATIONMODE=none
+      - TZ=Asia/Seoul
+    depends_on:
+      - opensearch
+    deploy:
+      resources:
+        limits:
+          cpus: '1'
+          memory: 1G
+        reservations:
+          cpus: '0.2'
+          memory: 512M
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5601/api/status"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    restart: unless-stopped
+    networks:
+      - openary_network
+
+networks:
+  openary_network:
+    driver: bridge
+
+volumes:
+  ollama_data:
+    driver: local
+  rabbitmq_data:
+    driver: local
+  minio_data:
+    driver: local
+  mariadb_data:
+    driver: local
+  pgdata:
+    driver: local
+  mongodb_data:
+    driver: local
+  qdrant_data:
+    driver: local
+  opensearch_data:
+    driver: local

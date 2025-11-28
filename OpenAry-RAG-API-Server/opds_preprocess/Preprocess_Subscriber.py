@@ -20,6 +20,8 @@ from datetime import datetime
 from pytz import timezone
 from functools import lru_cache
 from contextlib import contextmanager
+from opensearchpy import OpenSearch, RequestsHttpConnection
+import urllib3
 
 print("build:2025-02-26#10:15")
 
@@ -76,6 +78,13 @@ secretkey = minio_info['secretkey']
 
 opds_system_db = config['database']['opds_system_db']
 
+# OpenSearch 설정 (텍스트 색인용)
+vector_opensearch = config.get('database', {}).get('vector_db_opensearch', {})
+opensearch_address = vector_opensearch.get('address', 'localhost')
+opensearch_port = vector_opensearch.get('port', 9200)
+opensearch_id = vector_opensearch.get('id', 'admin')
+opensearch_pwd = vector_opensearch.get('pwd', 'admin')
+
 mongo_uri = f"mongodb://{mongo_user}:{mongo_passwd}@{mongo_host}:{mongo_port}/?authSource={auth_source}&authMechanism=SCRAM-SHA-1"
 
 # 큐 이름 설정
@@ -125,6 +134,31 @@ def get_minio_client():
         yield client
     finally:
         pass  # MinIO 클라이언트는 명시적으로 닫을 필요가 없음
+
+
+@contextmanager
+def get_opensearch_client():
+    """OpenSearch 클라이언트 컨텍스트 매니저 (텍스트 색인용)"""
+    # theprismdata@gmail.com
+    try:
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+        
+        client = OpenSearch(
+            hosts=[{'host': opensearch_address, 'port': opensearch_port}],
+            http_auth=(opensearch_id, opensearch_pwd),
+            http_compress=True,
+            use_ssl=False,  # HTTP 사용
+            verify_certs=False,
+            ssl_show_warn=False,
+            timeout=30,
+            retry_on_timeout=True,
+            max_retries=3,
+            connection_class=RequestsHttpConnection
+        )
+        yield client
+    except Exception as e:
+        logger.error(f"OpenSearch 클라이언트 생성 오류: {str(e)}")
+        yield None
 
 
 # RabbitMQ 연결 관리 클래스
@@ -345,8 +379,110 @@ def extract_content_from_bucket(user_code, doc_id, file_name):
     return 1, formed_clear_contents, "ok"
 
 
+def ensure_opensearch_index(user_code, opensearch_client):
+    """OpenSearch 텍스트 검색용 인덱스 생성 (theprismdata@gmail.com)"""
+    if not opensearch_client:
+        return False
+    
+    index_name = f"text_index_{user_code.lower()}"
+    
+    try:
+        # 인덱스가 존재하는지 확인
+        if opensearch_client.indices.exists(index=index_name):
+            logger.debug(f"OpenSearch 인덱스 {index_name} 이미 존재")
+            return True
+        
+        # 인덱스 설정 (한국어 분석기 사용)
+        index_body = {
+            "settings": {
+                "analysis": {
+                    "analyzer": {
+                        "korean": {
+                            "type": "standard",
+                            "stopwords": "_korean_"
+                        }
+                    }
+                },
+                "number_of_shards": 1,
+                "number_of_replicas": 0
+            },
+            "mappings": {
+                "properties": {
+                    "doc_id": {
+                        "type": "keyword"
+                    },
+                    "filename": {
+                        "type": "keyword"
+                    },
+                    "content": {
+                        "type": "text",
+                        "analyzer": "standard",
+                        "fields": {
+                            "keyword": {
+                                "type": "keyword"
+                            }
+                        }
+                    },
+                    "user_code": {
+                        "type": "keyword"
+                    },
+                    "indexed_at": {
+                        "type": "date"
+                    }
+                }
+            }
+        }
+        
+        opensearch_client.indices.create(index=index_name, body=index_body)
+        logger.info(f"OpenSearch 인덱스 {index_name} 생성 완료")
+        return True
+        
+    except Exception as e:
+        logger.error(f"OpenSearch 인덱스 생성 오류: {str(e)}")
+        return False
+
+
+def index_document_to_opensearch(user_code, doc_id, file_name, clean_contents):
+    """문서를 OpenSearch에 텍스트 색인 (theprismdata@gmail.com)"""
+    try:
+        with get_opensearch_client() as opensearch_client:
+            if not opensearch_client:
+                logger.warning("OpenSearch 클라이언트를 사용할 수 없습니다.")
+                return False
+            
+            # 인덱스 확인 및 생성
+            if not ensure_opensearch_index(user_code, opensearch_client):
+                return False
+            
+            index_name = f"text_index_{user_code.lower()}"
+            
+            # 문서 색인 데이터 준비
+            document = {
+                "doc_id": str(doc_id),
+                "filename": file_name,
+                "content": clean_contents,
+                "user_code": user_code,
+                "indexed_at": datetime.now(timezone('Asia/Seoul')).isoformat()
+            }
+            
+            # 문서 색인 (doc_id를 문서 ID로 사용)
+            opensearch_client.index(
+                index=index_name,
+                id=f"{doc_id}",
+                body=document,
+                refresh=True  # 즉시 검색 가능하도록
+            )
+            
+            logger.info(f"OpenSearch에 문서 색인 완료: doc_id={doc_id}, filename={file_name}")
+            return True
+            
+    except Exception as e:
+        logger.error(f"OpenSearch 문서 색인 오류: {str(e)}")
+        return False
+
+
 def store_document_content(user_code, doc_id, file_name, clean_contents):
-    """문서 내용을 MongoDB에 저장"""
+    """문서 내용을 MongoDB에 저장 및 OpenSearch에 텍스트 색인 (theprismdata@gmail.com)"""
     with get_mongo_connection() as mongodb_genai:
         user_collection = mongodb_genai[user_code]
 
@@ -377,6 +513,9 @@ def store_document_content(user_code, doc_id, file_name, clean_contents):
                 }}
             )
             logger.debug(f"mongo update id {doc_id}")
+    
+    # OpenSearch에 텍스트 색인
+    index_document_to_opensearch(user_code, doc_id, file_name, clean_contents)
 
 
 def publish_to_queues(user_email, user_code, doc_id, file_name):
