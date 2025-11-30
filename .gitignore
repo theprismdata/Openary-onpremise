@@ -21,3 +21,4 @@ package-lock.json
 .vscode
 *.pt
 OpenAry-RAG-API-Server/opds_chat_rest/models/
+OpenAry-RAG-API-Server/opds_chat_rest/reranker_model/

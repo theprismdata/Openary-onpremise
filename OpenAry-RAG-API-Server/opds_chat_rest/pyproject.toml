@@ -1,0 +1,20 @@
+[tool.pylint]
+# 작성자: theprismdata@gmail.com
+# Pylint 스타일 가이드 비활성화
+
+disable = [
+    "all"
+]
+
+[tool.black]
+line-length = 999
+skip-string-normalization = true
+
+[tool.isort]
+profile = "black"
+line_length = 999
+
+[tool.autopep8]
+max_line_length = 999
+ignore = ["E", "W"]
+

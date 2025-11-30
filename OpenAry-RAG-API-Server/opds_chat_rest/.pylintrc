@@ -1,0 +1,7 @@
+[MASTER]
+# 작성자: theprismdata@gmail.com
+# Pylint 설정 - 스타일 검사 비활성화
+
+[MESSAGES CONTROL]
+disable=all
+

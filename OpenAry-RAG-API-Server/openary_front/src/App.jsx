@@ -1,3 +1,4 @@
+// theprismdata@gmail.com
 // src/App.jsx
 import { useEffect } from "react";
 import {
@@ -13,6 +14,7 @@ import ProtectedRoute from "./components/auth/ProtectedRoute";
 import ChatWindow from "./components/chat/ChatWindow";
 import MainLayout from "./components/layout/MainLayout";
 import { getStoredAuth } from "./services/authService";
+import { UploadProvider } from "./contexts/UploadContext";
 
 export default function App() {
   const dispatch = useDispatch();
@@ -28,8 +30,9 @@ export default function App() {
 
   return (
     <Router>
-      <MainLayout>
-        <Routes>
+      <UploadProvider>
+        <MainLayout>
+          <Routes>
           {/* 로그인 상태일 때는 /login으로 접근 시 /chat으로 리다이렉트 */}
           <Route
             path="/login"
@@ -81,7 +84,8 @@ export default function App() {
             }
           />
         </Routes>
-      </MainLayout>
+        </MainLayout>
+      </UploadProvider>
     </Router>
   );
 }

@@ -251,6 +251,34 @@ class LLMSelector:
                 self.logger.warning("LOCAL 모드에서 사용 가능한 Ollama 모델이 없습니다.")
             return ollama_model
 
+    def get_fallback_llm(self, failed_llm: LLM) -> Optional[LLM]:
+        """
+        실패한 LLM에 대한 대체 LLM 반환
+        작성자: theprismdata@gmail.com
+        """
+        # OpenAI 오류 시 Claude 모델로 먼저 시도
+        if isinstance(failed_llm, ChatOpenAI):
+            claude_model = self.models.get('Claude')
+            if claude_model:
+                self.logger.info("OpenAI API 오류 감지, Claude 모델로 전환합니다.")
+                return claude_model
+            # Claude가 없으면 기본 모델 시도
+            if self.default_model and self.default_model != failed_llm:
+                self.logger.info("OpenAI API 오류 감지, 기본 모델로 전환합니다.")
+                return self.default_model
+        
+        # Claude 오류 시 기본 모델로 먼저 시도
+        if isinstance(failed_llm, ChatAnthropic):
+            if self.default_model and self.default_model != failed_llm:
+                self.logger.info("Claude API 오류 감지, 기본 모델로 전환합니다.")
+                return self.default_model
+        
+        # 기타 오류 시 기본 모델 시도
+        if self.default_model and self.default_model != failed_llm:
+            return self.default_model
+        
+        return None
+
     def get_llm_info(self, llm: LLM) -> str:
         """선택된 LLM 정보 반환"""
         if isinstance(llm, ChatAnthropic):

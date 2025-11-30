@@ -24,7 +24,7 @@ agent:
   Tavily: ""
 
 upstage:
-  apikey: ""
+  apikey: "up_EAmIgkYJj5V4cSz1XRVD8kKCmh4OW"
 
 minio:
   address: ""

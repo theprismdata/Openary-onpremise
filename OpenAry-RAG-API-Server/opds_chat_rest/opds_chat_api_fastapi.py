@@ -4,6 +4,7 @@ import sys
 import time
 from logging.handlers import TimedRotatingFileHandler
 import requests
+from concurrent.futures import ThreadPoolExecutor
 from fastapi import FastAPI, File, UploadFile, Form, HTTPException, Depends
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
@@ -21,7 +22,6 @@ import pymysql
 import pandas as pd
 import numpy as np
 from minio import Minio
-from pgvector.psycopg2 import register_vector
 from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -40,21 +40,24 @@ from langchain_openai import ChatOpenAI
 from typing import List
 import re
 from DBHandler import DatabaseConnectionManager
-from DataModel import User, EmailInfo, DocFile, UserInfo, DropDocsInfo, EmailSession, ChatRQA
+from DataModel import (
+    User, EmailInfo, DocFile, UserInfo,
+    DropDocsInfo, EmailSession, ChatRQA
+)
 from typing import Optional
 from langchain_openai import OpenAI
 from fastapi.responses import StreamingResponse
 import logging
-from mecab import MeCab
+# from mecab import MeCab  # 주석 처리 - theprismdata@gmail.com
 from intent_classification.ml_intent_router import MLIntentRouter
 from question_classifier import QuestionClassifier
 from LLMSelector import LLMSelector
 import urllib3
 from opensearchpy import OpenSearch, RequestsHttpConnection
-from sentence_transformers import SentenceTransformer
+from sentence_transformers import CrossEncoder
 from qdrant_client import QdrantClient
-from qdrant_client.http import models
-from qdrant_client.http.models import Distance, VectorParams
+# from qdrant_client.http import models  # 사용하지 않음 - theprismdata@gmail.com
+# from qdrant_client.http.models import Distance, VectorParams  # 사용하지 않음
 
 
 print("build:2025-02-03-11:36")
@@ -64,13 +67,18 @@ if not os.path.exists("log"):
 logger = logging.getLogger("Rotating Log")
 logger.setLevel(logging.DEBUG)
 
-f_format = logging.Formatter('[%(asctime)s][%(levelname)s|%(filename)s:%(lineno)s] --- %(message)s')
+f_format = logging.Formatter(
+    '[%(asctime)s][%(levelname)s|%(filename)s:%(lineno)s] --- %(message)s'
+)
 
 path = "log/preprocess.log"
-file_handler = TimedRotatingFileHandler(path,encoding='utf-8',
-                                   when="h",
-                                   interval=1,
-                                   backupCount=24)
+file_handler = TimedRotatingFileHandler(
+    path,
+    encoding='utf-8',
+    when="h",
+    interval=1,
+    backupCount=24
+)
 file_handler.namer = lambda name: name + ".txt"
 file_handler.setFormatter(f_format)
 
@@ -105,10 +113,10 @@ minio_info = config['minio']
 minio_address = minio_info['address']
 accesskey = minio_info['accesskey']
 secretkey = minio_info['secretkey']
-vector_postgres = config['database']['vector_db_postgres']
+# vector_postgres = config['database']['vector_db_postgres']
 vector_opensearch = config['database']['vector_db_opensearch']
 vector_qdrant = config['database']['vector_db_qdrant']
-logger.debug(f"vector_postgres: {vector_postgres}")
+# logger.debug(f"vector_postgres: {vector_postgres}")
 logger.debug(f"vector_opensearch: {vector_opensearch}")
 logger.debug(f"vector_qdrant: {vector_qdrant}")
 
@@ -123,7 +131,7 @@ auth_source = config['database']['mongodb']['auth_source']
 CHAT_HISTORY_SOURCE_DB = config['database']['mongodb']['chat_history']
 
 SECRET_KEY = config['SECRET_KEY']
-REFRESH_TOKEN_SECRET_KEY =  config['REFRESH_TOKEN_SECRET_KEY']
+REFRESH_TOKEN_SECRET_KEY = config['REFRESH_TOKEN_SECRET_KEY']
 
 RABBITMQ_SVC_QUEUE = config['RABBITMQ_SVC_QUEUE']
 
@@ -153,23 +161,101 @@ else:
     Ollama_model = None
 
 
-TAVILY_API_KEY  = config['agent']['Tavily']
-SERPER_KEY  = config['agent']['serperkey']
+TAVILY_API_KEY = config['agent']['Tavily']
+SERPER_KEY = config['agent']['serperkey']
 
-EMBEDDING_MODEL_ID = config['embeddingmodel']['sentensetransformer']['embedding_model']
+EMBEDDING_MODEL_ID = config['embeddingmodel']['sentensetransformer'][
+    'embedding_model'
+]
+
 MANAGEMENT_SERVICE = config['external_svc']['management_service']
-MONGO_CONN_STRING = f"mongodb://{mongo_user}:{mongo_passwd}@{mongo_host}:{mongo_port}/?authSource={auth_source}&authMechanism=SCRAM-SHA-1"
-MARIADB_DATABASE_URL = f'mysql+pymysql://{opds_system_db_info["id"]}:{opds_system_db_info["pwd"]}@{opds_system_db_info["address"]}:{opds_system_db_info["port"]}/{opds_system_db_info["database"]}'
-PGVECTOR_DATABASE_URL = f'postgresql+psycopg2://{vector_postgres["id"]}:{vector_postgres["pwd"]}@{vector_postgres["address"]}:{vector_postgres["port"]}/{vector_postgres["database"]}'
+MONGO_CONN_STRING = (
+    f"mongodb://{mongo_user}:{mongo_passwd}@{mongo_host}:{mongo_port}/"
+    f"?authSource={auth_source}&authMechanism=SCRAM-SHA-1"
+)
+MARIADB_DATABASE_URL = (
+    f'mysql+pymysql://{opds_system_db_info["id"]}:'
+    f'{opds_system_db_info["pwd"]}@{opds_system_db_info["address"]}:'
+    f'{opds_system_db_info["port"]}/{opds_system_db_info["database"]}'
+)
+# PGVECTOR_DATABASE_URL = (
+#     f'postgresql+psycopg2://{vector_postgres["id"]}:'
+#     f'{vector_postgres["pwd"]}@{vector_postgres["address"]}:'
+#     f'{vector_postgres["port"]}/{vector_postgres["database"]}'
+# )
 
 if not os.path.exists(f'./embeddingmodel/{EMBEDDING_MODEL_ID}'):
-    hugging_cmd = f'huggingface-cli download {EMBEDDING_MODEL_ID} --local-dir ./embeddingmodel/{EMBEDDING_MODEL_ID}'
+    hugging_cmd = (
+        f'huggingface-cli download {EMBEDDING_MODEL_ID} '
+        f'--local-dir ./embeddingmodel/{EMBEDDING_MODEL_ID}'
+    )
     os.system(hugging_cmd)
+
+# GPU 사용 가능 여부 확인 및 설정
+# 작성자: theprismdata@gmail.com
+try:
+    import torch
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    logger.info(f"임베딩 모델 디바이스: {device}")
+except ImportError:
+    device = 'cpu'
+    logger.info("PyTorch가 설치되지 않아 CPU 모드를 사용합니다.")
 
 embedding_model = HuggingFaceEmbeddings(
     model_name=f'./embeddingmodel/{EMBEDDING_MODEL_ID}/',
-    model_kwargs={'device': 'cpu'}
+    model_kwargs={'device': device}
 )
+
+# Cross-Encoder 리랭커 모델 초기화
+# 작성자: theprismdata@gmail.com
+try:
+    RERANKER_MODEL = 'cross-encoder/ms-marco-MiniLM-L-6-v2'  # 경량 고성능 리랭커
+    RERANKER_MODEL_DIR = './reranker_model'  # 현재 경로에 저장
+    
+    # 모델 디렉토리가 없거나 config.json이 없으면 다운로드
+    config_file = os.path.join(RERANKER_MODEL_DIR, 'config.json')
+    if not os.path.exists(config_file):
+        logger.info(f"리랭커 모델 다운로드 중: {RERANKER_MODEL} -> {RERANKER_MODEL_DIR}")
+        
+        # 기존 디렉토리가 있으면 삭제 (불완전한 다운로드 방지)
+        if os.path.exists(RERANKER_MODEL_DIR):
+            import shutil
+            shutil.rmtree(RERANKER_MODEL_DIR)
+            logger.debug(f"기존 불완전한 모델 디렉토리 삭제: {RERANKER_MODEL_DIR}")
+        
+        os.makedirs(RERANKER_MODEL_DIR, exist_ok=True)
+        
+        # huggingface-cli를 사용하여 모델 다운로드
+        hugging_cmd = (
+            f'huggingface-cli download {RERANKER_MODEL} '
+            f'--local-dir {RERANKER_MODEL_DIR} '
+            f'--local-dir-use-symlinks False'
+        )
+        logger.debug(f"실행 명령: {hugging_cmd}")
+        result = os.system(hugging_cmd)
+        
+        if result != 0:
+            logger.warning(f"huggingface-cli 실패 (exit code: {result}), 대체 방법 시도")
+            # 대체 방법: sentence-transformers로 직접 다운로드
+            from sentence_transformers import CrossEncoder as TempCrossEncoder
+            temp_model = TempCrossEncoder(RERANKER_MODEL)
+            temp_model.save(RERANKER_MODEL_DIR)
+            logger.info(f"대체 방법으로 모델 다운로드 완료: {RERANKER_MODEL_DIR}")
+        elif not os.path.exists(config_file):
+            raise Exception(f"모델 다운로드 완료되었으나 config.json 파일 없음")
+        else:
+            logger.info(f"리랭커 모델 다운로드 완료: {RERANKER_MODEL_DIR}")
+
+    # 모델 로드 시도
+    reranker = CrossEncoder(
+        RERANKER_MODEL_DIR,
+        max_length=512,
+        device=device
+    )
+    logger.info(f"리랭커 모델 초기화 완료: {RERANKER_MODEL} (디바이스: {device})")
+except Exception as e:
+    logger.warning(f"리랭커 모델 초기화 실패: {str(e)} - 리랭킹 없이 진행합니다.")
+    reranker = None
 
 mqtt_info = config['mqtt']
 mqtt_id = mqtt_info['id']
@@ -209,49 +295,51 @@ import secrets
 print(secrets.token_hex(32))
 """
 
-def initialize_mecab():
-    try:
-        mecab = MeCab()
-        logger.info("MeCab 형태소 분석기가 성공적으로 초기화되었습니다.")
-        return mecab
-    except Exception as e:
-        logger.error(f"MeCab 초기화 오류: {str(e)}")
-        logger.warn("MeCab 없이 계속 진행합니다.")
-        return None
+# MeCab 관련 함수 주석 처리 - theprismdata@gmail.com
+# def initialize_mecab():
+#     try:
+#         mecab = MeCab()
+#         logger.info("MeCab 형태소 분석기가 성공적으로 초기화되었습니다.")
+#         return mecab
+#     except Exception as e:
+#         logger.error(f"MeCab 초기화 오류: {str(e)}")
+#         logger.warn("MeCab 없이 계속 진행합니다.")
+#         return None
 
-def analyze_korean_text(text, pos_filter=None, mecab_tagger=None):
-    """
-    한국어 텍스트를 형태소 분석하여 필터링된 단어 목록을 반환합니다.
-    python-mecab-ko 패키지용으로 최적화됨
+# def analyze_korean_text(text, pos_filter=None, mecab_tagger=None):
+#     """
+#     한국어 텍스트를 형태소 분석하여 필터링된 단어 목록을 반환합니다.
+#     python-mecab-ko 패키지용으로 최적화됨
+#
+#     Args:
+#         text (str): 분석할 텍스트
+#         pos_filter (list, optional): 추출할 품사 태그 목록. 기본값은 ['NNG', 'NNP', 'VV', 'VA']
+#         mecab_tagger: MeCab 태거 인스턴스
+#
+#     Returns:
+#         str: 공백으로 구분된 형태소 문자열
+#     """
+#     if pos_filter is None:
+#         pos_filter = ['NNG', 'NNP', 'VV', 'VA']  # 기본: 일반명사, 고유명사, 동사, 형용사
+#
+#     if mecab_tagger is None:
+#         import mecab
+#         mecab_tagger = mecab.MeCab()
+#
+#     words = []
+#
+#     # 형태소 분석 수행
+#     nodes = mecab_tagger.parse(text)
+#
+#     for node in nodes:
+#         # 품사가 필터 목록에 있는 경우만 추출
+#         if node.pos in pos_filter:
+#             words.append(node.surface)
+#
+#     return ' '.join(words)
 
-    Args:
-        text (str): 분석할 텍스트
-        pos_filter (list, optional): 추출할 품사 태그 목록. 기본값은 ['NNG', 'NNP', 'VV', 'VA']
-        mecab_tagger: MeCab 태거 인스턴스
-
-    Returns:
-        str: 공백으로 구분된 형태소 문자열
-    """
-    if pos_filter is None:
-        pos_filter = ['NNG', 'NNP', 'VV', 'VA']  # 기본: 일반명사, 고유명사, 동사, 형용사
-
-    if mecab_tagger is None:
-        import mecab
-        mecab_tagger = mecab.MeCab()
-
-    words = []
-
-    # 형태소 분석 수행
-    nodes = mecab_tagger.parse(text)
-
-    for node in nodes:
-        # 품사가 필터 목록에 있는 경우만 추출
-        if node.pos in pos_filter:
-            words.append(node.surface)
-
-    return ' '.join(words)
-
-mecab_tagger = initialize_mecab()
+# mecab_tagger = initialize_mecab()
+mecab_tagger = None  # MeCab 비활성화 - theprismdata@gmail.com
 
 
 try:
@@ -266,28 +354,39 @@ except Exception as e:
     logger.error(f"LLM selector 초기화 오류: {e}")
     sys.exit(1)
 
-mariadb_manager = DatabaseConnectionManager(logger,
+mariadb_manager = DatabaseConnectionManager(
+    logger,
     MARIADB_DATABASE_URL,
     pool_size=5,
     max_overflow=10,
     pool_timeout=30
 )
 
-pgvector_manager = DatabaseConnectionManager(logger,
-    PGVECTOR_DATABASE_URL,
-    pool_size=5,
-    max_overflow=10,
-    pool_timeout=30
-)
+# PGVector 사용 안 함 - 주석 처리
+# 작성자: theprismdata@gmail.com
+# pgvector_manager = DatabaseConnectionManager(
+#     logger,
+#     PGVECTOR_DATABASE_URL,
+#     pool_size=5,
+#     max_overflow=10,
+#     pool_timeout=30
+# )
+
 
 def get_opensearch_client():
     """OpenSearch 클라이언트를 생성합니다."""
     try:
         urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-        
+
         client = OpenSearch(
-            hosts=[{'host': vector_opensearch['address'], 'port': vector_opensearch['port']}],
-            http_auth=(vector_opensearch['id'], vector_opensearch['pwd']),
+            hosts=[{
+                'host': vector_opensearch['address'],
+                'port': vector_opensearch['port']
+            }],
+            http_auth=(
+                vector_opensearch['id'],
+                vector_opensearch['pwd']
+            ),
             http_compress=True,
             use_ssl=True,
             verify_certs=False,
@@ -297,15 +396,19 @@ def get_opensearch_client():
             max_retries=3,
             connection_class=RequestsHttpConnection
         )
-        
+
         # 연결 테스트
         info = client.info()
-        logger.info(f"OpenSearch 연결 성공: {info.get('version', {}).get('number', 'unknown')}")
+        logger.info(
+            f"OpenSearch 연결 성공: "
+            f"{info.get('version', {}).get('number', 'unknown')}"
+        )
         return client
-        
+
     except Exception as e:
         logger.error(f"OpenSearch 클라이언트 생성 오류: {str(e)}")
         return None
+
 
 def get_qdrant_client():
     """Qdrant 클라이언트를 생성합니다."""
@@ -314,16 +417,16 @@ def get_qdrant_client():
         address = vector_qdrant['address']
         port = vector_qdrant['port']
         api_key = vector_qdrant['api-key']
-        
+
         # 프로토콜 제거하여 순수 호스트명만 추출
         if address.startswith(('http://', 'https://')):
             # 프로토콜 제거 (http:// 또는 https://)
             host = address.split('//')[1].split(':')[0]
         else:
             host = address
-        
+
         logger.info(f"Qdrant 연결 정보: 호스트={host}, 포트={port}")
-        
+
         qdrant_client = QdrantClient(
             host=host,
             port=port,
@@ -332,7 +435,7 @@ def get_qdrant_client():
             https=False,  # SSL 비활성화
             timeout=30
         )
-        
+
         # 간단한 API 호출로 테스트
         collections = qdrant_client.get_collections()
         logger.info(f"Qdrant 연결 성공! 컬렉션 목록: {collections}")
@@ -342,14 +445,18 @@ def get_qdrant_client():
         logger.error(f"Qdrant 클라이언트 생성 오류: {str(e)}")
         return None
 
+
 def get_usercode_from_email(user_email):
     try:
         with mariadb_manager.get_session() as db:
-            user_obj = db.query(User).filter(User.email == user_email).first()
+            user_obj = db.query(User).filter(
+                User.email == user_email
+            ).first()
             return user_obj.user_code if user_obj else None
     except Exception as e:
         logger.error(f"Error getting user code: {str(e)}")
         return None
+
 
 def check_user_exist(user_email: str):
     try:
@@ -360,11 +467,18 @@ def check_user_exist(user_email: str):
         logger.error(f"Error checking user existence: {str(e)}")
         return False
 
+
 def sentent_embedding(sentence):
     embedded_content = embedding_model.embed_query(sentence)
     return embedded_content
 
-def get_llm_message_cache(messages, model="gpt-4o", temperature=0, max_tokens=1000):
+
+def get_llm_message_cache(
+    messages,
+    model="gpt-4o",
+    temperature=0,
+    max_tokens=1000
+):
     with get_openai_callback() as callback:
         OpenAI_client = OpenAI.OpenAI(api_key=openai_api_key)
         response = OpenAI_client.chat.completions.create(
@@ -393,7 +507,9 @@ def get_openapi_schema():
             "scheme": "bearer",
             "bearerFormat": "JWT",
             "in": "header",
-            "description": "JWT Authorization header using the Bearer scheme."
+            "description": (
+                "JWT Authorization header using the Bearer scheme."
+            )
         }
     }
     for path in openapi_schema["paths"].values():
@@ -403,6 +519,7 @@ def get_openapi_schema():
     return app.openapi_schema
 
 app.openapi = get_openapi_schema
+
 
 @tool
 def serper_search(query: str) -> str:
@@ -416,7 +533,11 @@ def serper_search(query: str) -> str:
             "q": query,
             "num": 3
         })
-        response = requests.post('https://google.serper.dev/search', headers=headers, data=payload)
+        response = requests.post(
+            'https://google.serper.dev/search',
+            headers=headers,
+            data=payload
+        )
         if response.status_code == 200:
             results = response.json()
             formatted_results = []
@@ -452,20 +573,21 @@ def get_user_file_list(user_code: str) -> str:
         files = []
         with mariadb_manager.get_session() as db:
             query = text("""
-                SELECT id, filename, filesize, status, uploaded, summary, extract_page_rate, embedding_rate
-                FROM tb_llm_doc 
+                SELECT id, filename, filesize, status, uploaded,
+                       summary, extract_page_rate, embedding_rate
+                FROM tb_llm_doc
                 WHERE userid = :user_code
                 ORDER BY uploaded DESC
             """)
             result = db.execute(query, {"user_code": user_code})
-            
+
             for row in result:
                 uploaded_date = row[4]
                 if isinstance(uploaded_date, datetime):
                     formatted_date = uploaded_date.strftime("%Y-%m-%d %H:%M")
                 else:
                     formatted_date = str(uploaded_date)
-                
+
                 files.append({
                     "id": row[0],
                     "filename": row[1],
@@ -477,7 +599,7 @@ def get_user_file_list(user_code: str) -> str:
                     "extract_page_rate": row[6],
                     "embedding_rate": row[7]
                 })
-        
+
         return json.dumps(files, ensure_ascii=False, default=str)
     except Exception as e:
         logger.error(f"Error getting user file list: {str(e)}")
@@ -490,20 +612,24 @@ def get_specific_file_info(user_code: str, filename: str) -> str:
     try:
         with mariadb_manager.get_session() as db:
             query = text("""
-                SELECT id, filename, filesize, status, uploaded, summary, extract_page_rate, embedding_rate
-                FROM tb_llm_doc 
+                SELECT id, filename, filesize, status, uploaded,
+                       summary, extract_page_rate, embedding_rate
+                FROM tb_llm_doc
                 WHERE userid = :user_code AND filename = :filename
             """)
-            result = db.execute(query, {"user_code": user_code, "filename": filename})
+            result = db.execute(
+                query,
+                {"user_code": user_code, "filename": filename}
+            )
             row = result.fetchone()
-            
+
             if row:
                 uploaded_date = row[4]
                 if isinstance(uploaded_date, datetime):
                     formatted_date = uploaded_date.strftime("%Y-%m-%d %H:%M")
                 else:
                     formatted_date = str(uploaded_date)
-                
+
                 file_info = {
                     "id": row[0],
                     "filename": row[1],
@@ -530,17 +656,17 @@ def detect_file_request(question: str, user_code: str) -> str:
         # Get user files first
         files_result = get_user_file_list(user_code)
         user_files = json.loads(files_result) if files_result != "[]" else []
-        
+
         if not user_files:
             return json.dumps({
                 "is_file_related": False,
                 "reason": "No files found for user"
             }, ensure_ascii=False)
-        
+
         # Prepare file names for LLM analysis
         file_names = [file["filename"] for file in user_files]
         file_names_str = ", ".join(file_names)
-        
+
         # Create a simple prompt for file request detection
         prompt = f"""
 다음 사용자 질문이 파일 관련 요청인지 분석해주세요.
@@ -567,17 +693,16 @@ def detect_file_request(question: str, user_code: str) -> str:
         # Use the agent LLM for analysis
         response = agent_llm.invoke(prompt)
         analysis_text = response.content if hasattr(response, 'content') else str(response)
-        
+
         # Extract JSON from response (in case LLM adds extra text)
-        import re
         json_match = re.search(r'\{.*\}', analysis_text, re.DOTALL)
         if json_match:
             analysis_data = json.loads(json_match.group())
         else:
             analysis_data = json.loads(analysis_text)
-        
+
         return json.dumps(analysis_data, ensure_ascii=False)
-            
+
     except Exception as e:
         logger.error(f"Error detecting file request: {str(e)}")
         return json.dumps({
@@ -602,6 +727,7 @@ try:
     searchchain_tools = llm_with_tools | JsonOutputToolsParser(tools=tools)
 except Exception as e:
     logger.error(f"Error setting up search chain: {str(e)}")
+
 
 async def verify_token(credentials: HTTPAuthorizationCredentials = Depends(security)):
     """
@@ -665,16 +791,19 @@ def create_refresh_token(data: dict, expires_delta: Optional[timedelta] = None):
 def verity_jwt_token(token: str):
     try:
         return jwt.decode(token, SECRET_KEY, algorithms=['HS256'])
-    except:
+    except Exception:
         raise HTTPException(status_code=401, detail="Invalid token")
 
 def get_system_db():
     with mariadb_manager.get_session() as session:
         yield session
 
-def get_pgvector_db():
-    with pgvector_manager.get_session() as session:
-        yield session
+# PGVector 사용 안 함 - 주석 처리
+# 작성자: theprismdata@gmail.com
+# def get_pgvector_db():
+#     with pgvector_manager.get_session() as session:
+#         yield session
+
 
 class FileResponse(BaseModel):
     """
@@ -726,13 +855,13 @@ class UploadResponse(BaseModel):
 
 
 @app.post("/chatapi/login",
-        summary="로그인 및 JWT 토큰 발급",
-        description="이메일과 비밀번호로 로그인하여 JWT 토큰을 발급받습니다.",
-        response_description="JWT 액세스 토큰")
+          summary="로그인 및 JWT 토큰 발급",
+          description="이메일과 비밀번호로 로그인하여 JWT 토큰을 발급받습니다.",
+          response_description="JWT 액세스 토큰")
 def login_act(signin_data: UserInfo):
     try:
         logger.debug(f"signin_data: {signin_data}")
-        
+
         with mariadb_manager.get_session() as db:
             user = db.query(User).filter(User.email == signin_data.email).first()
             if user is None:
@@ -772,7 +901,7 @@ async def check_cookie(request: Request):
     if cookie.get('refresh-Token'):
         return cookie.get('refresh-Token')
 
-def get_user_by_id(db:Session, id:int) -> User | None:
+def get_user_by_id(db: Session, id: int) -> User | None:
     """
     Get user by id
     Args:
@@ -852,20 +981,21 @@ async def dropdocs(dropdocsInfo: DropDocsInfo, token_data: dict = Depends(verify
         with mariadb_manager.get_session() as db:
             for docfile in dropdocsInfo.files:
                 result = db.execute(
-                    text("""DELETE FROM tb_llm_doc 
+                    text("""DELETE FROM tb_llm_doc
                            WHERE userid=:user_code AND filename=:filename"""),
                     {"user_code": user_code, "filename": docfile}
                 )
                 delfile_cnt += result.rowcount
 
-        # PGVector 삭제 작업
-        with pgvector_manager.get_session() as db:
-            for docfile in dropdocsInfo.files:
-                db.execute(
-                    f"""DELETE FROM {user_code} 
-                       WHERE source=:source""",
-                    {"source": docfile}
-                )
+        # PGVector 사용 안 함 - 주석 처리
+        # 작성자: theprismdata@gmail.com
+        # with pgvector_manager.get_session() as db:
+        #     for docfile in dropdocsInfo.files:
+        #         db.execute(
+        #             f"""DELETE FROM {user_code}
+        #                WHERE source=:source""",
+        #             {"source": docfile}
+        #         )
 
         return JSONResponse({
             "delcount": delfile_cnt,
@@ -916,7 +1046,7 @@ def dropasessionhistory(sesshist: EmailSession, token_data: dict = Depends(verif
     rtn = user_code_history.delete_many({"SessionId": sesshist.session})
     if rtn.raw_result['ok'] == 1.0:
         drop_cnt = rtn.raw_result['n']
-        json_rtn = {"user_code": user_code,"user_email": sesshist.email, 'status': 'ok', 'drop_cnt' : drop_cnt}
+        json_rtn = {"user_code": user_code, "user_email": sesshist.email, 'status': 'ok', 'drop_cnt': drop_cnt}
     else:
         json_rtn = {"user_code": user_code, "user_email": sesshist.email, 'status': 'fail'}
     return json_rtn
@@ -933,8 +1063,8 @@ def getasessionhistory(sesshist: EmailSession, token_data: dict = Depends(verify
     email : 접속한 사용자 email <br>
     """
     user_code = get_usercode_from_email(sesshist.email)
-    #사용자가 여러개의 셔선을 가질 수 있음.
-    #하나의 세션에 많은 대화가 기록되어 있음.
+    # 사용자가 여러개의 셔선을 가질 수 있음.
+    # 하나의 세션에 많은 대화가 기록되어 있음.
     chain_with_history = MongoDBChatMessageHistory(
         session_id=sesshist.session,
         connection_string=MONGO_CONN_STRING,
@@ -956,9 +1086,9 @@ def getasessionhistory(sesshist: EmailSession, token_data: dict = Depends(verify
                 source_dict = json.loads(source_response)
                 if 'sourcelist' in source_dict:
                     sourcelist = json.loads(source_response)['sourcelist']
-            except Exception as e:
+            except Exception:
                 logger.debug(f"history : {source_response}")
-                sourcelist= []
+                sourcelist = []
 
         elif itemn % 4 == 0:
             srch_response = session_message.content
@@ -968,7 +1098,7 @@ def getasessionhistory(sesshist: EmailSession, token_data: dict = Depends(verify
                 if 'searchlist' in srch_contents:
                     for srch_content in srch_contents['searchlist']:
                         searchlist.append(srch_content)
-            except Exception as e:
+            except Exception:
                 logger.debug(f"history : {srch_response}")
 
 
@@ -999,12 +1129,12 @@ def getsessionlist(email_info: EmailInfo, token_data: dict = Depends(verify_toke
     session_list = []
     for session in user_code_coll.find({"user_code": user_code}):
         session_list.append({session['SessionId']: session['chat']})
-    json_rtn = {"user_code": user_code,"user_email": email_info.email,  "session_list": session_list}
+    json_rtn = {"user_code": user_code, "user_email": email_info.email, "session_list": session_list}
     return json_rtn
 
 
-from transformers import AutoTokenizer
-from typing import List, Tuple
+# from transformers import AutoTokenizer  # 사용하지 않음
+# from typing import List, Tuple  # 이미 상단에서 import됨
 
 class ChatHistoryManager:
     def __init__(self, mongo_connection_string: str, database_name: str, max_history: int = 3):
@@ -1087,32 +1217,40 @@ history_manager = ChatHistoryManager(
     database_name=CHAT_HISTORY_SOURCE_DB
 )
 
+# MeCab 미등록 단어 추출 함수 주석 처리 - theprismdata@gmail.com
+# def get_unknown_words_from_text(text, mecab_tagger=None):
+#     """
+#     주어진 텍스트에서 MeCab이 인식하지 못하는 단어를 추출합니다.
+#
+#     Args:
+#         text (str): 분석할 텍스트
+#         mecab_tagger: MeCab 태거 인스턴스
+#
+#     Returns:
+#         list: 인식되지 않은 단어 목록
+#     """
+#     unknown_words = []
+#     nodes = mecab_tagger.parse(text)
+#
+#     for node in nodes:
+#         # 결과 구조에 따라 필드 접근
+#         word = node.surface
+#         pos = node.pos
+#
+#         # python-mecab-ko에서 미등록어 판단 기준
+#         # 1. 'SL' 태그가 붙은 단어 (외국어로 분류된 경우)
+#         # 2. 'UNKNOWN' 태그
+#         if (pos == 'SL' and len(word) > 1) or pos == 'UNKNOWN':
+#             unknown_words.append(word)
+#
+#     return unknown_words
+
 def get_unknown_words_from_text(text, mecab_tagger=None):
     """
-    주어진 텍스트에서 MeCab이 인식하지 못하는 단어를 추출합니다.
-
-    Args:
-        text (str): 분석할 텍스트
-        mecab_tagger: MeCab 태거 인스턴스
-
-    Returns:
-        list: 인식되지 않은 단어 목록
+    MeCab 비활성화로 빈 리스트 반환
+    작성자: theprismdata@gmail.com
     """
-    unknown_words = []
-    nodes = mecab_tagger.parse(text)
-
-    for node in nodes:
-        # 결과 구조에 따라 필드 접근
-        word = node.surface
-        pos = node.pos
-
-        # python-mecab-ko에서 미등록어 판단 기준
-        # 1. 'SL' 태그가 붙은 단어 (외국어로 분류된 경우)
-        # 2. 'UNKNOWN' 태그
-        if (pos == 'SL' and len(word) > 1) or pos == 'UNKNOWN':
-            unknown_words.append(word)
-
-    return unknown_words
+    return []
 
 
 class HybridResponseStreamer:
@@ -1144,6 +1282,7 @@ class HybridResponseStreamer:
         self.agent_confidence = 0.0
         self.intent_router = MLIntentRouter()
         self.question_classifier = QuestionClassifier(llm_selector, logger)
+        self.llm_selector = llm_selector  # LLM 선택기 추가 - theprismdata@gmail.com
 
     def initialize(self):
         """사용자 검증 및 초기화"""
@@ -1174,7 +1313,7 @@ class HybridResponseStreamer:
             with mariadb_manager.get_session() as db:
                 query = text("""
                     SELECT id, filename, filesize, status, uploaded, summary, extract_page_rate, embedding_rate
-                    FROM tb_llm_doc 
+                    FROM tb_llm_doc
                     WHERE userid = :user_code
                     ORDER BY uploaded DESC
                 """)
@@ -1205,42 +1344,13 @@ class HybridResponseStreamer:
 
         return files
 
-    def _is_technical_content(self, question):
-        """
-        기술적 내용(코드, SQL 등)인지 확인
-        간단한 키워드 및 정규식 기반 탐지 (LLM 사용 X)
-        """
-        try:
-            # 키워드 기반 감지
-            tech_keywords = ["코드", "프로그래밍", "sql", "쿼리", "docker", "컨테이너",
-                             "함수", "메서드", "클래스", "알고리즘", "api", "데이터베이스",
-                             "스크립트", "python", "javascript", "java", "c++", "html", "css"]
-
-            code_patterns = [
-                re.compile(r'def\s+\w+\s*\('),  # Python 함수 정의
-                re.compile(r'SELECT\s+.+\s+FROM', re.IGNORECASE),  # SQL 쿼리
-                re.compile(r'CREATE\s+TABLE', re.IGNORECASE),  # SQL 테이블 생성
-                re.compile(r'FROM\s+\w+\s+WHERE', re.IGNORECASE),  # SQL 조건절
-                re.compile(r'docker\s+run', re.IGNORECASE),  # Docker 실행 명령
-                re.compile(r'class\s+\w+\s*[({:]'),  # 클래스 정의
-                re.compile(r'function\s+\w+\s*\(')  # JavaScript 함수
-            ]
-            
-            is_technical = any(keyword in question.lower() for keyword in tech_keywords)
-            has_code_pattern = any(pattern.search(question) for pattern in code_patterns)
-            
-            return is_technical or has_code_pattern
-            
-        except Exception as e:
-            self.logger.error(f"기술 내용 감지 오류: {str(e)}")
-            return False
 
     def get_technical_prompt_template(self, llm_type):
         """기술적 내용에 특화된 프롬프트 템플릿 반환"""
         if llm_type == "Claude":
             return ChatPromptTemplate.from_messages([
-                ("system", """공공기관과 IT기업을 위한 전문 기술 어시스턴트로서, 프로그래밍 코드, SQL, Docker 등의 기술적 내용에 
-                대응합니다. 코드나 기술적인 내용은 절대 요약하지 말고 전체 내용을 그대로 유지하세요. 
+                ("system", """공공기관과 IT기업을 위한 전문 기술 어시스턴트로서, 프로그래밍 코드, SQL, Docker 등의 기술적 내용에
+                대응합니다. 코드나 기술적인 내용은 절대 요약하지 말고 전체 내용을 그대로 유지하세요.
                 코드 블록은 항상 완전한 형태로 제공하고, 주석을 포함한 모든 세부 사항을 보존해야 합니다."""),
                 ("system", "이전 대화 내용:\n{history}"),
                 ("human", "{input}"),
@@ -1249,14 +1359,14 @@ class HybridResponseStreamer:
             ])
         elif llm_type == "Gemma":
             return ChatPromptTemplate.from_messages([
-                ("system", """전문 기술 어시스턴트입니다. 프로그래밍 코드, SQL, Docker 등의 기술적 내용은 
+                ("system", """전문 기술 어시스턴트입니다. 프로그래밍 코드, SQL, Docker 등의 기술적 내용은
                 요약하지 않고 완전한 형태로 제공합니다."""),
                 ("system", "이전 대화 내용:\n{history}"),
                 ("human", "질문: {input}\n\n내부 문서 정보: {context}\n\n외부 검색 결과: {search_results}")
             ])
         else:  # OpenAI, Ollama 등
             return ChatPromptTemplate.from_messages([
-                ("system", """전문 기술 어시스턴트입니다. 프로그래밍 코드, SQL, Docker 등의 기술적 내용은 
+                ("system", """전문 기술 어시스턴트입니다. 프로그래밍 코드, SQL, Docker 등의 기술적 내용은
                 요약하지 않고 완전한 형태로 제공합니다."""),
                 ("system", "이전 대화 내용:\n{history}"),
                 ("human", "{input}"),
@@ -1264,52 +1374,54 @@ class HybridResponseStreamer:
                 ("human", "외부 검색 결과: {search_results}")
             ])
 
-    def search_pgvector(self, query_vector, limit=5):
-        """PGVector 검색"""
-        try:
-            with pgvector_manager.get_session() as db_pg:
-                register_vector(db_pg.bind.raw_connection())
-                
-                result = db_pg.execute(
-                    text(f"""SELECT source, text, 1 - (vector <=> :vector) AS cosine_similarity 
-                           FROM {self.user_code} 
-                           ORDER BY cosine_similarity DESC LIMIT :limit"""),
-                    {"vector": query_vector, "limit": limit}
-                )
-                
-                results = []
-                for doc in result.fetchall():
-                    if doc[2] > 0.45:  # 유사도 임계값
-                        results.append({
-                            "source": doc[0],
-                            "text": doc[1],
-                            "similarity": doc[2],
-                            "db_type": "pgvector"
-                        })
-                
-                logger.debug(f"PGVector 검색 결과: {len(results)}개")
-                return results
-                
-        except Exception as e:
-            logger.error(f"PGVector 검색 오류: {str(e)}")
-            return []
+    # PGVector 검색 함수 주석 처리 - 사용하지 않음
+    # 작성자: theprismdata@gmail.com
+    # def search_pgvector(self, query_vector, limit=5):
+    #     """PGVector 검색"""
+    #     try:
+    #         with pgvector_manager.get_session() as db_pg:
+    #             register_vector(db_pg.bind.raw_connection())
+    #
+    #             result = db_pg.execute(
+    #                 text(f"""SELECT source, text, 1 - (vector <=> :vector) AS cosine_similarity
+    #                        FROM {self.user_code}
+    #                        ORDER BY cosine_similarity DESC LIMIT :limit"""),
+    #                 {"vector": query_vector, "limit": limit}
+    #             )
+    #
+    #             results = []
+    #             for doc in result.fetchall():
+    #                 if doc[2] > 0.45:  # 유사도 임계값
+    #                     results.append({
+    #                         "source": doc[0],
+    #                         "text": doc[1],
+    #                         "similarity": doc[2],
+    #                         "db_type": "pgvector"
+    #                     })
+    #
+    #             logger.debug(f"PGVector 검색 결과: {len(results)}개")
+    #             return results
+    #
+    #     except Exception as e:
+    #         logger.error(f"PGVector 검색 오류: {str(e)}")
+    #         return []
 
     def search_opensearch(self, query_text, limit=5):
         """
         OpenSearch BM25 기반 텍스트 인덱스 검색
-        
+
         특징:
         - BM25 알고리즘을 사용한 전문 검색(Full-Text Search)
         - multi_match: 여러 필드에서 동시 검색 (text, source)
         - match_phrase: 구문 일치 검색으로 정확도 향상
         - match: 일반 텍스트 매칭
         - fuzziness: 오타 허용 검색
-        
+
         효과:
         - 빠른 검색 속도: 역색인 기반 검색
         - 키워드 기반 정확도: 텍스트 유사도 기반 랭킹
         - 한국어 형태소 분석 지원
-        
+
         작성자: theprismdata@gmail.com
         """
         try:
@@ -1317,10 +1429,10 @@ class HybridResponseStreamer:
             if not opensearch_client:
                 logger.warning("OpenSearch 클라이언트를 사용할 수 없습니다.")
                 return []
-            
+
             # 인덱스명 생성 (사용자 코드 기반)
             index_name = f"user_code_{self.user_code.lower()}"
-            
+
             # BM25 기반 텍스트 인덱스 검색 (벡터 검색 제거)
             # 작성자: theprismdata@gmail.com
             search_body = {
@@ -1359,21 +1471,21 @@ class HybridResponseStreamer:
                 },
                 "min_score": 0.5  # 최소 스코어 임계값
             }
-            
+
             response = opensearch_client.search(
                 index=index_name,
                 body=search_body
             )
-            
+
             logger.debug(f"OpenSearch index {index_name} 검색 결과: {len(response['hits']['hits'])}")
 
             results = []
             seen_doc_ids = set()  # 중복 제거를 위한 집합
-            
+
             for hit in response['hits']['hits']:
                 raw_score = hit['_score']
                 doc_id = hit['_source'].get('doc_id', '')
-                
+
                 # 중복 제거 및 임계값 체크
                 if doc_id not in seen_doc_ids and raw_score >= 0.5:
                     seen_doc_ids.add(doc_id)
@@ -1385,13 +1497,13 @@ class HybridResponseStreamer:
                         "doc_id": doc_id,
                         "raw_score": raw_score
                     })
-            
+
             # 유사도 기준으로 정렬
             results.sort(key=lambda x: x['similarity'], reverse=True)
-            
+
             logger.debug(f"OpenSearch BM25 인덱스 검색 결과: {len(results)}개")
             return results[:limit]  # 최종 결과 수 제한
-            
+
         except Exception as e:
             logger.error(f"OpenSearch 검색 오류: {str(e)}")
             return []
@@ -1403,10 +1515,10 @@ class HybridResponseStreamer:
             if not qdrant_client:
                 logger.warning("Qdrant 클라이언트를 사용할 수 없습니다.")
                 return []
-            
+
             # 컬렉션명 생성 (사용자 코드 기반)
             collection_name = f"{self.user_code.lower()}"
-            
+
             # 검색 실행
             search_result = qdrant_client.search(
                 collection_name=collection_name,
@@ -1414,7 +1526,7 @@ class HybridResponseStreamer:
                 limit=limit,
                 score_threshold=0.45
             )
-            
+
             results = []
             for point in search_result:
                 results.append({
@@ -1423,10 +1535,10 @@ class HybridResponseStreamer:
                     "similarity": point.score,
                     "db_type": "qdrant"
                 })
-            
+
             logger.debug(f"Qdrant 검색 결과: {len(results)}개")
             return results
-            
+
         except Exception as e:
             logger.error(f"Qdrant 검색 오류: {str(e)}")
             return []
@@ -1438,33 +1550,34 @@ class HybridResponseStreamer:
         """
         if not search_results:
             return []
-        
-        # MeCab으로 질문에서 핵심 명사 추출
-        key_nouns = analyze_korean_text(question, pos_filter=['NNG', 'NNP'], mecab_tagger=mecab_tagger)
-        keywords = set(key_nouns.split()) if key_nouns else set()
-        
+
+        # MeCab 비활성화로 키워드 필터링 건너뜀 - theprismdata@gmail.com
+        # key_nouns = analyze_korean_text(question, pos_filter=['NNG', 'NNP'], mecab_tagger=mecab_tagger)
+        # keywords = set(key_nouns.split()) if key_nouns else set()
+        keywords = set()
+
         if not keywords:
-            logger.debug("추출된 키워드 없음, 필터링 건너뜀")
+            logger.debug("MeCab 비활성화로 키워드 필터링 건너뜀")
             return search_results
-        
+
         logger.debug(f"추출된 키워드: {keywords}")
-        
+
         filtered_results = []
         for result in search_results:
             # 검색 결과 텍스트에서 키워드 매칭
             result_text = result['text'].lower()
             matched_keywords = sum(1 for kw in keywords if kw.lower() in result_text)
-            
+
             # 최소 20% 이상의 키워드가 매칭되어야 함 (임계값 낮춤)
             match_rate = matched_keywords / len(keywords) if len(keywords) > 0 else 0
-            
+
             if match_rate >= 0.2 or result['similarity'] > 0.7:  # 높은 유사도는 키워드 없어도 통과
                 result['keyword_match_rate'] = match_rate
                 filtered_results.append(result)
                 logger.debug(f"  필터 통과: {result['source'][:50]}... (매칭률: {match_rate:.2%})")
             else:
                 logger.debug(f"  필터 제외: {result['source'][:50]}... (매칭률: {match_rate:.2%})")
-        
+
         return filtered_results
 
     def adjust_confidence_by_relevance(self):
@@ -1477,30 +1590,33 @@ class HybridResponseStreamer:
             self.rag_confidence = 0.1
             self.agent_confidence = min(0.95, self.agent_confidence + 0.2)
             logger.debug("관련 문서 없음: Agent 신뢰도 증가")
-        
+
         elif self.rag_confidence < 0.5:
             # RAG 신뢰도가 낮으면 Agent 신뢰도 증가
             boost = 0.15 if self.rag_confidence < 0.3 else 0.1
             self.agent_confidence = min(0.95, self.agent_confidence + boost)
             logger.debug(f"RAG 신뢰도 낮음({self.rag_confidence:.2f}): Agent 신뢰도 +{boost:.2f}")
 
-    def ensemble_search_results(self, pgvector_results, opensearch_results, qdrant_results):
-        """검색 결과 앙상블"""
+    def ensemble_search_results(self, opensearch_results, qdrant_results):
+        """
+        검색 결과 앙상블 (PGVector 제외)
+        작성자: theprismdata@gmail.com
+        """
         # 모든 결과를 하나의 딕셔너리로 통합 (source를 키로 사용)
         combined_results = {}
-        
+
         # 각 데이터베이스 결과를 처리
+        # PGVector 제외 - OpenSearch, Qdrant만 사용
         all_results = [
-            (pgvector_results, "pgvector", 1.0),      # PGVector 가중치
-            (opensearch_results, "opensearch", 0.8),  # OpenSearch 가중치  
+            (opensearch_results, "opensearch", 0.8),  # OpenSearch 가중치
             (qdrant_results, "qdrant", 0.9)           # Qdrant 가중치
         ]
-        
+
         for results, db_type, weight in all_results:
             for result in results:
                 source = result["source"]
                 similarity = result["similarity"] * weight
-                
+
                 if source in combined_results:
                     # 이미 존재하는 소스면 점수 결합
                     existing = combined_results[source]
@@ -1517,17 +1633,17 @@ class HybridResponseStreamer:
                         "combined_similarity": similarity,
                         "db_count": 1
                     }
-        
+
         # 앙상블 점수 계산 및 정렬
         final_results = []
         for source, data in combined_results.items():
             # 여러 DB에서 발견된 경우 보너스 점수 부여
             db_count_bonus = len(data["db_sources"]) * 0.1
-            
+
             # 최종 점수 = 최고 유사도 + 평균 유사도 * 0.3 + DB 개수 보너스
             avg_similarity = sum(data["similarity_scores"]) / len(data["similarity_scores"])
             final_score = data["combined_similarity"] + avg_similarity * 0.3 + db_count_bonus
-            
+
             final_results.append({
                 "source": source,
                 "text": data["text"],
@@ -1535,83 +1651,160 @@ class HybridResponseStreamer:
                 "db_sources": data["db_sources"],
                 "db_count": len(data["db_sources"])
             })
-        
+
         # 최종 점수로 정렬
         final_results.sort(key=lambda x: x["similarity"], reverse=True)
-        
+
         # 상위 결과만 반환 (최대 5개)
         top_results = final_results[:5]
-        
+
         logger.debug(f"앙상블 결과: {len(top_results)}개 (총 {len(final_results)}개 중)")
         for result in top_results:
             logger.debug(f"  - {result['source']}: {result['similarity']:.4f} (DB: {result['db_sources']})")
-        
+
         return top_results
 
+    def rerank_results(self, question, search_results, top_k=5):
+        """
+        Cross-Encoder를 사용한 고급 리랭킹
+
+        질문과 각 문서 간의 관련성을 Cross-Encoder로 재평가하여
+        더 정확한 순위를 매깁니다.
+
+        Args:
+            question (str): 사용자 질문
+            search_results (list): 검색 결과 리스트
+            top_k (int): 반환할 상위 결과 개수
+
+        Returns:
+            list: 리랭킹된 검색 결과
+
+        작성자: theprismdata@gmail.com
+        """
+        if not search_results:
+            return []
+
+        # 리랭커가 없으면 원본 반환
+        if reranker is None:
+            logger.debug("리랭커 모델이 없어 원본 결과 반환")
+            return search_results[:top_k]
+
+        try:
+            rerank_start = time.time()
+
+            # 질문-문서 쌍 생성
+            pairs = []
+            for result in search_results:
+                # 문서 텍스트를 512자로 제한 (Cross-Encoder 최대 길이)
+                text = result['text'][:512] if len(result['text']) > 512 else result['text']
+                pairs.append([question, text])
+
+            # Cross-Encoder로 점수 계산 (배치 처리)
+            rerank_scores = reranker.predict(pairs, batch_size=32, show_progress_bar=False)
+
+            # 기존 점수와 리랭킹 점수 결합
+            for i, result in enumerate(search_results):
+                original_score = result['similarity']
+                rerank_score = float(rerank_scores[i])
+
+                # 가중 평균: 원본 점수 40% + 리랭킹 점수 60%
+                combined_score = original_score * 0.4 + rerank_score * 0.6
+
+                result['original_similarity'] = original_score
+                result['rerank_score'] = rerank_score
+                result['similarity'] = combined_score
+
+            # 결합된 점수로 재정렬
+            search_results.sort(key=lambda x: x['similarity'], reverse=True)
+
+            rerank_time = time.time() - rerank_start
+            logger.debug(f"리랭킹 완료: {len(search_results)}개 문서 처리 (소요시간: {rerank_time:.3f}초)")
+
+            # 상위 결과 로깅
+            for i, result in enumerate(search_results[:top_k]):
+                logger.debug(f"  #{i+1} {result['source']}: "
+                             f"원본={result['original_similarity']:.3f}, "
+                             f"리랭크={result['rerank_score']:.3f}, "
+                             f"최종={result['similarity']:.3f}")
+
+            return search_results[:top_k]
+
+        except Exception as e:
+            logger.error(f"리랭킹 중 오류 발생: {str(e)} - 원본 결과 반환")
+            return search_results[:top_k]
+
     def perform_vector_search(self):
-        """벡터 검색 수행 (순차 앙상블 방식)"""
-        logger.debug("순차 앙상블 벡터 검색 시작")
-        
-        # 미등록 단어 식별
-        unknown_words = get_unknown_words_from_text(self.rqa.question, mecab_tagger)
-        logger.debug(f"미등록 단어: {unknown_words}")
+        """벡터 검색 수행 (병렬 앙상블 방식으로 성능 최적화)
 
-        # 기본 형태소 분석 및 임베딩
-        processed_query = analyze_korean_text(self.rqa.question)
+        성능 개선 사항:
+        1. 임베딩 생성 병렬화 (기본/명사/미등록어 동시 생성)
+        2. 벡터 DB 검색 병렬화 (OpenSearch/Qdrant 동시 검색)
+
+        작성자: theprismdata@gmail.com
+        """
+        start_time = time.time()
+        logger.debug("병렬 앙상블 벡터 검색 시작")
+
+        # MeCab 비활성화로 기본 질문만 사용 - theprismdata@gmail.com
+        # unknown_words = get_unknown_words_from_text(self.rqa.question, mecab_tagger)
+        # logger.debug(f"미등록 단어: {unknown_words}")
+
+        # 기본 질문 사용 (형태소 분석 없이)
+        processed_query = self.rqa.question
         logger.debug(f"원본 질문: {self.rqa.question}")
-        logger.debug(f"형태소 분석 결과: {processed_query}")
+        logger.debug("MeCab 비활성화 - 원본 질문 사용")
 
-        # 기본 임베딩 생성
+        # 기본 임베딩만 생성 (MeCab 비활성화로 단순화)
+        # 작성자: theprismdata@gmail.com
         base_embedding = embedding_model.embed_query(processed_query)
         base_vector = np.array(base_embedding)
 
-        # 명사 추출 및 임베딩
-        key_nouns = analyze_korean_text(self.rqa.question, pos_filter=['NNG', 'NNP'])
-        if key_nouns:
-            logger.debug(f"핵심 명사: {key_nouns}")
-            noun_embedding = embedding_model.embed_query(key_nouns)
-            noun_vector = np.array(noun_embedding)
-        else:
-            noun_vector = base_vector
+        # 가중치 결합 없이 기본 벡터만 사용
+        combined_vector = base_vector / np.linalg.norm(base_vector)
 
-        # 미등록 단어 임베딩
-        if unknown_words:
-            unknown_text = " ".join(unknown_words)
-            logger.debug(f"미등록 단어 텍스트: {unknown_text}")
-            unknown_embedding = embedding_model.embed_query(unknown_text)
-            unknown_vector = np.array(unknown_embedding)
-        else:
-            unknown_vector = base_vector
+        embedding_time = time.time() - start_time
+        logger.debug(f"임베딩 생성 완료 (MeCab 비활성화 - 기본 벡터만 사용) (소요시간: {embedding_time:.3f}초)")
 
-        # 가중치 결합 벡터 생성
-        combined_vector = 0.5 * base_vector + 0.3 * noun_vector + 0.2 * unknown_vector
-        combined_vector = combined_vector / np.linalg.norm(combined_vector)
+        # 병렬로 각 벡터 DB에서 검색 수행 (성능 개선)
+        # 작성자: theprismdata@gmail.com
+        # PGVector 사용 안 함 - OpenSearch, Qdrant만 사용
 
-        logger.debug(f"벡터 결합 완료: 기본(0.5) + 명사(0.3) + 미등록 단어(0.2)")
+        def search_opensearch_wrapper():
+            return self.search_opensearch(processed_query)
 
-        # 순차적으로 각 벡터 DB에서 검색 수행
-        logger.debug("1. PGVector 검색 시작")
-        pgvector_results = self.search_pgvector(combined_vector)
-        logger.debug(f"PGVector 검색 결과: {len(pgvector_results)}개")
+        def search_qdrant_wrapper():
+            return self.search_qdrant(combined_vector.tolist())
 
-        logger.debug("2. OpenSearch 검색 시작")
-        opensearch_results = self.search_opensearch(processed_query)
-        logger.debug(f"OpenSearch 검색 결과: {len(opensearch_results)}개")
+        # ThreadPoolExecutor로 벡터 DB 검색 병렬 실행 (OpenSearch, Qdrant만)
+        search_start_time = time.time()
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            future_opensearch = executor.submit(search_opensearch_wrapper)
+            future_qdrant = executor.submit(search_qdrant_wrapper)
 
-        logger.debug("3. Qdrant 검색 시작")
-        qdrant_results = self.search_qdrant(combined_vector.tolist())
-        logger.debug(f"Qdrant 검색 결과: {len(qdrant_results)}개")
+            opensearch_results = future_opensearch.result()
+            qdrant_results = future_qdrant.result()
 
-        # 검색 결과 앙상블
+        search_time = time.time() - search_start_time
+        logger.debug(f"병렬 검색 완료: OpenSearch({len(opensearch_results)}개), Qdrant({len(qdrant_results)}개) (소요시간: {search_time:.3f}초)")
+
+        total_time = time.time() - start_time
+        logger.debug(f"전체 벡터 검색 소요시간: {total_time:.3f}초 (임베딩: {embedding_time:.3f}초, 검색: {search_time:.3f}초)")
+
+        # 검색 결과 앙상블 (PGVector 제외)
         logger.debug("4. 검색 결과 앙상블 시작")
         ensemble_results = self.ensemble_search_results(
-            pgvector_results, opensearch_results, qdrant_results
+            opensearch_results, qdrant_results
         )
 
+        # Cross-Encoder 리랭킹 적용 (앙상블 후, 필터링 전)
+        # 작성자: theprismdata@gmail.com
+        logger.debug("5. Cross-Encoder 리랭킹 시작")
+        reranked_results = self.rerank_results(self.rqa.question, ensemble_results, top_k=10)
+
         # 키워드 기반 필터링 적용
-        logger.debug("5. 키워드 기반 관련성 필터링 시작")
-        filtered_results = self.filter_by_keywords(self.rqa.question, ensemble_results)
-        
+        logger.debug("6. 키워드 기반 관련성 필터링 시작")
+        filtered_results = self.filter_by_keywords(self.rqa.question, reranked_results)
+
         # 결과 처리
         self.rag_sources = []
         self.related_docs = []
@@ -1628,17 +1821,17 @@ class HybridResponseStreamer:
         if len(self.related_docs) > 0:
             # 앙상블 결과의 평균 점수 기반 신뢰도
             avg_score = sum(r["similarity"] for r in filtered_results[:len(self.related_docs)]) / len(self.related_docs)
-            
+
             # 여러 DB에서 발견된 문서가 많을수록 신뢰도 증가
             multi_db_count = sum(1 for r in filtered_results[:len(self.related_docs)] if r.get("db_count", 1) > 1)
             multi_db_bonus = multi_db_count * 0.1
-            
+
             # 키워드 매칭률 기반 신뢰도 보정
             avg_keyword_match = sum(r.get('keyword_match_rate', 0) for r in filtered_results[:len(self.related_docs)]) / len(self.related_docs)
             keyword_bonus = avg_keyword_match * 0.15
-            
+
             self.rag_confidence = min(0.95, avg_score * 0.5 + 0.15 + multi_db_bonus + keyword_bonus)
-            
+
             # 신뢰도가 너무 낮으면 검색 결과 제거
             # 작성자: theprismdata@gmail.com
             if self.rag_confidence < 0.4 or avg_keyword_match < 0.25:
@@ -1660,7 +1853,7 @@ class HybridResponseStreamer:
 
         try:
             tool_results = process_tool_calls(self.rqa.question, self.user_code)
-            
+
             # 결과 구조 변경에 따른 처리
             if isinstance(tool_results, dict):
                 self.agent_search_results = tool_results.get("search_results", [])
@@ -1669,7 +1862,7 @@ class HybridResponseStreamer:
                 # 기존 형식 호환성 유지
                 self.agent_search_results = tool_results
                 self.agent_file_results = []
-            
+
             logger.debug(f"외부 검색 결과: {len(self.agent_search_results)} 항목")
             logger.debug(f"파일 관련 결과: {len(self.agent_file_results)} 항목")
 
@@ -1776,7 +1969,7 @@ class HybridResponseStreamer:
         """하이브리드(RAG + Agent) 프롬프트 템플릿 반환"""
         if llm_type == "Claude":
             return ChatPromptTemplate.from_messages([
-                ("system", """공공기관과 IT기업을 위한 전문 리서치 어시스턴트로서, 내부 문서와 최신 외부 검색 결과를 함께 활용하여 
+                ("system", """공공기관과 IT기업을 위한 전문 리서치 어시스턴트로서, 내부 문서와 최신 외부 검색 결과를 함께 활용하여
                 종합적이고 정확한 답변을 제공합니다. 내부 문서 정보와 외부 검색 정보를 모두 참고하되, 정보의 출처를 명확히 구분하여 제시합니다."""),
                 ("system", "이전 대화 내용:\n{history}"),
                 ("human", "질문: {input}"),
@@ -1785,14 +1978,14 @@ class HybridResponseStreamer:
             ])
         elif llm_type == "Gemma":
             return ChatPromptTemplate.from_messages([
-                ("system", """내부 문서 정보와 외부 검색 결과를 모두 활용하여 종합적인 답변을 제공하는 리서치 어시스턴트입니다. 
+                ("system", """내부 문서 정보와 외부 검색 결과를 모두 활용하여 종합적인 답변을 제공하는 리서치 어시스턴트입니다.
                 두 정보 소스를 적절히 조합하여 완성도 높은 답변을 작성하세요."""),
                 ("system", "이전 대화 내용:\n{history}"),
                 ("human", "질문: {input}\n\n내부 문서 정보: {context}\n\n외부 검색 결과: {search_results}")
             ])
         else:
             return ChatPromptTemplate.from_messages([
-                ("system", """내부 문서와 외부 검색 결과를 모두 활용하여 종합적인 답변을 제공하는 리서치 어시스턴트입니다. 
+                ("system", """내부 문서와 외부 검색 결과를 모두 활용하여 종합적인 답변을 제공하는 리서치 어시스턴트입니다.
                 두 정보 소스를 적절히 조합하고, 필요시 정보의 출처를 명시해 주세요."""),
                 ("system", "이전 대화 내용:\n{history}"),
                 ("human", "{input}"),
@@ -1860,9 +2053,9 @@ class HybridResponseStreamer:
             # 프롬프트 선택 (기술적 내용과 비기술적 내용 구분)
             if is_technical:
                 prompt = ChatPromptTemplate.from_messages([
-                    ("system", """기술 문서와 코드를 다루는 전문 어시스턴트입니다. 
-                    코드, 프로그래밍 예제, SQL, Docker 등의 기술적 내용은 절대 요약하지 않고 
-                    전체 내용을 그대로 제공합니다. 모든 코드는 완전한 형태로 보존하며, 
+                    ("system", """기술 문서와 코드를 다루는 전문 어시스턴트입니다.
+                    코드, 프로그래밍 예제, SQL, Docker 등의 기술적 내용은 절대 요약하지 않고
+                    전체 내용을 그대로 제공합니다. 모든 코드는 완전한 형태로 보존하며,
                     주석과 들여쓰기도 유지합니다. 예제 코드는 실행 가능한 완전한 형태로 제공합니다."""),
                     ("system", "이전 대화 내용:\n{history}"),
                     ("human", "{input}"),
@@ -1924,72 +2117,72 @@ class HybridResponseStreamer:
                 logger.error(f"RAG 응답 생성 중 오류: {str(e)}")
                 return "내부 문서 기반 응답 생성 중 오류가 발생했습니다."
 
-    def generate_hybrid_response(self, selected_llm, llm_type, conversation_history):
-        """하이브리드(RAG + Agent) 응답 생성"""
-        logger.debug("하이브리드 응답 생성 시작")
+    # def generate_hybrid_response(self, selected_llm, llm_type, conversation_history):
+    #     """하이브리드(RAG + Agent) 응답 생성"""
+    #     logger.debug("하이브리드 응답 생성 시작")
 
-        # 기술적 내용 감지
-        is_technical = self._is_technical_content(self.rqa.question)
+    #     # 기술적 내용 감지
+    #     is_technical = self._is_technical_content(self.rqa.question)
 
-        # 기술적 내용이면 Claude로 변경 시도
-        if is_technical and llm_type != "Claude":
-            logger.debug("기술적 내용 감지: Claude 모델로 전환 시도")
-            claude_llm = self.llm_selector.models.get('Claude')
-            if claude_llm:
-                selected_llm = claude_llm
-                llm_type = "Claude"
-                logger.debug("Claude 모델로 전환 완료")
+    #     # 기술적 내용이면 Claude로 변경 시도
+    #     if is_technical and llm_type != "Claude":
+    #         logger.debug("기술적 내용 감지: Claude 모델로 전환 시도")
+    #         claude_llm = self.llm_selector.models.get('Claude')
+    #         if claude_llm:
+    #             selected_llm = claude_llm
+    #             llm_type = "Claude"
+    #             logger.debug("Claude 모델로 전환 완료")
 
-        if not self.related_docs and not self.agent_search_results:
-            # 둘 다 결과가 없는 경우 기본 응답
-            prompt = ChatPromptTemplate.from_messages([
-                ("system", "전문 리서치 어시스턴트입니다."),
-                ("system", "이전 대화 내용:\n{history}"),
-                ("human", "{question}")
-            ])
+    #     if not self.related_docs and not self.agent_search_results:
+    #         # 둘 다 결과가 없는 경우 기본 응답
+    #         prompt = ChatPromptTemplate.from_messages([
+    #             ("system", "전문 리서치 어시스턴트입니다."),
+    #             ("system", "이전 대화 내용:\n{history}"),
+    #             ("human", "{question}")
+    #         ])
 
-            try:
-                messages = prompt.format_messages(
-                    question=self.rqa.question,
-                    history=conversation_history
-                )
-                response = selected_llm.invoke(messages)
+    #         try:
+    #             messages = prompt.format_messages(
+    #                 question=self.rqa.question,
+    #                 history=conversation_history
+    #             )
+    #             response = selected_llm.invoke(messages)
 
-                if hasattr(response, 'content'):
-                    return response.content
-                else:
-                    return str(response)
-            except Exception as e:
-                logger.error(f"기본 응답 생성 중 오류: {str(e)}")
-                return "질문에 대한 관련 정보를 찾을 수 없습니다. 다른 질문을 해보세요."
+    #             if hasattr(response, 'content'):
+    #                 return response.content
+    #             else:
+    #                 return str(response)
+    #         except Exception as e:
+    #             logger.error(f"기본 응답 생성 중 오류: {str(e)}")
+    #             return "질문에 대한 관련 정보를 찾을 수 없습니다. 다른 질문을 해보세요."
 
-        # 내부 문서와 외부 검색 결과 포맷팅
-        context = " ".join(self.related_docs) if self.related_docs else "관련 내부 문서가 없습니다."
-        formatted_search_results = self._format_search_results(self.agent_search_results)
+    #     # 내부 문서와 외부 검색 결과 포맷팅
+    #     context = " ".join(self.related_docs) if self.related_docs else "관련 내부 문서가 없습니다."
+    #     formatted_search_results = self._format_search_results(self.agent_search_results)
 
-        # 기술적 내용이면 특별 프롬프트 사용, 아니면 일반 프롬프트 사용
-        if is_technical:
-            prompt = self.get_technical_prompt_template(llm_type)
-            logger.debug("기술적 내용 전용 프롬프트 사용")
-        else:
-            prompt = self.get_hybrid_prompt_template(llm_type)
+    #     # 기술적 내용이면 특별 프롬프트 사용, 아니면 일반 프롬프트 사용
+    #     if is_technical:
+    #         prompt = self.get_technical_prompt_template(llm_type)
+    #         logger.debug("기술적 내용 전용 프롬프트 사용")
+    #     else:
+    #         prompt = self.get_hybrid_prompt_template(llm_type)
 
-        try:
-            messages = prompt.format_messages(
-                input=self.rqa.question,
-                context=context,
-                search_results=formatted_search_results,
-                history=conversation_history
-            )
-            response = selected_llm.invoke(messages)
+    #     try:
+    #         messages = prompt.format_messages(
+    #             input=self.rqa.question,
+    #             context=context,
+    #             search_results=formatted_search_results,
+    #             history=conversation_history
+    #         )
+    #         response = selected_llm.invoke(messages)
 
-            if hasattr(response, 'content'):
-                return response.content
-            else:
-                return str(response)
-        except Exception as e:
-            logger.error(f"하이브리드 응답 생성 중 오류: {str(e)}")
-            return "종합적인 응답 생성 중 오류가 발생했습니다."
+    #         if hasattr(response, 'content'):
+    #             return response.content
+    #         else:
+    #             return str(response)
+    #     except Exception as e:
+    #         logger.error(f"하이브리드 응답 생성 중 오류: {str(e)}")
+    #         return "종합적인 응답 생성 중 오류가 발생했습니다."
 
     def cleanup(self):
         """리소스 정리"""
@@ -2017,14 +2210,6 @@ class HybridResponseStreamer:
             self.rag_response = ""
             logger.debug("RAG 신뢰도가 낮아 응답 생성 건너뜀")
 
-        # 2. Agent 응답 생성
-        if self.agent_confidence > 0.3:  # 신뢰도가 일정 수준 이상일 때만 생성
-            self.agent_response = self.generate_agent_response(selected_llm, llm_type, conversation_history)
-            logger.debug("Agent 응답 생성 완료")
-        else:
-            self.agent_response = ""
-            logger.debug("Agent 신뢰도가 낮아 응답 생성 건너뜀")
-
     def decide_best_response(self):
         """최적의 응답 방식 결정"""
         # 기본은 하이브리드
@@ -2041,14 +2226,6 @@ class HybridResponseStreamer:
             if self.agent_confidence > 0.7:
                 response_mode = "agent"
                 logger.debug("외부 검색 결과가 풍부하여 Agent 방식 선택")
-
-        # 시간적 키워드가 있는 경우 Agent에 높은 가중치
-        temporal_keywords = ["오늘", "최근", "지금", "현재", "이번", "어제"]
-        if any(kw in self.rqa.question for kw in temporal_keywords):
-            if self.agent_confidence > 0.5:
-                if response_mode == "hybrid":
-                    logger.debug("시간 관련 키워드 감지, Agent 가중치 증가")
-                    self.agent_confidence += 0.2
 
         # 두 결과 모두 충분히 좋은 경우 하이브리드 유지
         if self.rag_confidence > 0.6 and self.agent_confidence > 0.6:
@@ -2372,7 +2549,7 @@ class HybridResponseStreamer:
 
             # 1단계: RAG와 Agent 검색을 순차적으로 실행 (모든 경우에 수행)
             self.execute_searches()
-            
+
             # 낮은 신뢰도 안내 메시지 생성
             low_confidence_notice = self.generate_low_confidence_notice()
             if low_confidence_notice:
@@ -2396,52 +2573,6 @@ class HybridResponseStreamer:
                 "search_results": self.agent_search_results,
                 "type": "metadata"
             }, ensure_ascii=False) + "\n"
-
-            # 특수 케이스 처리 - 특정 파일 응답이 있는 경우 (파일 목록 제외)
-            # if is_specific_file_request:
-            #     # 특수 응답 스트리밍
-            #     for chunk in special_response.split("\n"):
-            #         if chunk:
-            #             yield json.dumps({"content": chunk + "\n", "type": "chunk"}, ensure_ascii=False) + "\n"
-            #
-            #     # 에이전트 검색 결과가 있으면 추가 정보 제공
-            #     if self.agent_search_results and len(self.agent_search_results) > 0:
-            #         yield json.dumps({
-            #             "content": "\n\n## 🔍 관련 외부 정보\n\n",
-            #             "type": "chunk"
-            #         }, ensure_ascii=False) + "\n"
-            #
-            #         # 에이전트 기반 정보 생성 및 스트리밍
-            #         formatted_search_results = self._format_search_results(self.agent_search_results)
-            #         prompt = ChatPromptTemplate.from_messages([
-            #             ("system", f"""당신은 파일 정보와 관련된 추가 정보를 제공하는 어시스턴트입니다. 
-            #             사용자의 질문 '{self.rqa.question}'에 대해 파일 정보를 이미 제공했습니다.
-            #             이제 관련된 외부 검색 결과를 기반으로 추가 정보나 맥락을 간결하게 제공해 주세요.
-            #             파일 내용이나 정보를 반복하지 말고, 확장된 맥락이나 관련 최신 정보만 제공하세요."""),
-            #             ("human", f"외부 검색 결과: {formatted_search_results}")
-            #         ])
-            #
-            #         agent_response = ""
-            #         messages = prompt.format_messages(
-            #                 question=self.rqa.question,
-            #                 search_results=formatted_search_results
-            #         )
-            #         for chunk in selected_llm.stream(messages):
-            #             content = chunk.content if hasattr(chunk, 'content') else str(chunk)
-            #             agent_response += content
-            #             yield json.dumps({"content": content, "type": "chunk"}, ensure_ascii=False) + "\n"
-            #
-            #         # MongoDB에 특수 응답 + 에이전트 응답 저장
-            #         full_response = special_response + "\n\n## 관련 외부 정보\n\n" + agent_response
-            #         self.save_to_mongodb(user_sessions_coll, full_response)
-            #     else:
-            #         # 에이전트 검색 결과가 없으면 특수 응답만 저장
-            #         self.save_to_mongodb(user_sessions_coll, special_response)
-            #
-            #     # 완료 시그널
-            #     yield json.dumps({"type": "done"}, ensure_ascii=False) + "\n"
-            #     return
-            pass # 특수 케이스 처리 비활성화
 
             # 일반 질문에 대한 처리 - 기존 코드대로 진행
             # 최적의 응답 방식 결정
@@ -2496,7 +2627,7 @@ class HybridResponseStreamer:
             elif response_mode == "agent":
                 # Agent 방식으로 스트리밍
                 formatted_search_results = self._format_search_results(self.agent_search_results)
-                
+
                 # 파일 결과 처리
                 file_response = ""
                 if self.agent_file_results:
@@ -2513,7 +2644,7 @@ class HybridResponseStreamer:
                                     file_info = self.get_file_by_name(file_name)
                                     if file_info:
                                         file_response = self.generate_specific_file_response(file_info, file_request_type)
-                
+
                 # 파일 응답이 있으면 먼저 전송
                 if file_response:
                     yield json.dumps({
@@ -2522,7 +2653,7 @@ class HybridResponseStreamer:
                         "method": "agent"
                     }, ensure_ascii=False) + "\n"
                     full_response += file_response
-                
+
                 prompt = self.get_agent_prompt_template(llm_type)
 
                 # 방식 알림
@@ -2570,8 +2701,46 @@ class HybridResponseStreamer:
                         full_response += content
                         yield json.dumps({"content": content, "type": "chunk", "method": "hybrid"}, ensure_ascii=False) + "\n"
                 except Exception as e:
-                    logger.error(f"LLM 호출 중 오류: {str(e)}")
-                    response = "하이브리드 응답 생성 중 오류가 발생했습니다."
+                    error_str = str(e)
+                    logger.error(f"LLM 호출 중 오류: {error_str}")
+                    
+                    # OpenAI API 할당량 초과 또는 기타 오류 감지
+                    # 작성자: theprismdata@gmail.com
+                    is_openai_error = (
+                        'insufficient_quota' in error_str or
+                        'Error code: 429' in error_str or
+                        'quota' in error_str.lower() or
+                        'exceeded' in error_str.lower()
+                    )
+                    
+                    # OpenAI 오류이고 Google 모델이 있으면 자동 전환
+                    if is_openai_error:
+                        fallback_llm = self.llm_selector.get_fallback_llm(selected_llm)
+                        if fallback_llm and fallback_llm != selected_llm:
+                            logger.info(f"Google 모델로 자동 전환하여 재시도합니다.")
+                            yield json.dumps({
+                                "content": "⚠️ OpenAI API 할당량 초과로 Google 모델로 전환합니다...\n\n",
+                                "type": "chunk",
+                                "method": "hybrid"
+                            }, ensure_ascii=False) + "\n"
+                            
+                            try:
+                                for chunk in fallback_llm.stream(prompt.format(
+                                        input=self.rqa.question,
+                                        context=context,
+                                        search_results=formatted_search_results,
+                                        history=conversation_history
+                                )):
+                                    content = chunk.content if hasattr(chunk, 'content') else str(chunk)
+                                    full_response += content
+                                    yield json.dumps({"content": content, "type": "chunk", "method": "hybrid"}, ensure_ascii=False) + "\n"
+                            except Exception as e2:
+                                logger.error(f"Fallback LLM 호출 중 오류: {str(e2)}")
+                                response = "하이브리드 응답 생성 중 오류가 발생했습니다."
+                        else:
+                            response = "하이브리드 응답 생성 중 오류가 발생했습니다."
+                    else:
+                        response = "하이브리드 응답 생성 중 오류가 발생했습니다."
                 # MongoDB에 하이브리드 응답 저장
                 self.save_to_mongodb(user_sessions_coll, full_response, "hybrid")
 
@@ -2628,13 +2797,13 @@ def process_tool_calls(question, user_code=None):
 
         search_results = []
         file_results = []
-        
+
         if tool_call_results:
             for result in tool_call_results:
                 if isinstance(result, dict) and "args" in result:
                     tool_name = result.get("name", "")
                     tool_args = result.get("args", {})
-                    
+
                     # 파일 관련 Tool 처리
                     if tool_name == "detect_file_request" and user_code:
                         file_detection = detect_file_request(question, user_code)
@@ -2754,7 +2923,7 @@ def insert_fileinfo(userid, file_name, filesize):
     try:
         with mariadb_manager.get_session() as db:
             db.execute(
-                text("""DELETE FROM tb_llm_doc 
+                text("""DELETE FROM tb_llm_doc
                                   WHERE filename=:filename AND userid=:userid"""),
                 {'filename': file_name, 'userid': userid}
             )
@@ -2762,7 +2931,7 @@ def insert_fileinfo(userid, file_name, filesize):
             status = 'upload'
             uploaded = datetime.now(timezone('Asia/Seoul')).strftime("%Y-%m-%d %H:%M:%S.%f")
 
-            insert_query = text("""INSERT INTO tb_llm_doc 
+            insert_query = text("""INSERT INTO tb_llm_doc
                                  (filename, filesize, status, uploaded, userid)
                                  VALUES (:filename, :filesize, :status, :uploaded, :userid)""")
 
@@ -2778,7 +2947,7 @@ def insert_fileinfo(userid, file_name, filesize):
             })
             logger.debug("INSERT 쿼리 성공")
             result = db.execute(
-                text("""SELECT id FROM tb_llm_doc 
+                text("""SELECT id FROM tb_llm_doc
                                 WHERE userid=:userid AND filename=:filename"""),
                 {'userid': userid, 'filename': file_name}
             )

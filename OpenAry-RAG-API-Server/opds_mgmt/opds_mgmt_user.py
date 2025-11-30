@@ -5,23 +5,18 @@ import pymysql
 import pandas as pd
 import os
 from logging.handlers import TimedRotatingFileHandler
-from pgvector.psycopg2 import register_vector
 import logging
 import hashlib
 from minio import Minio
-import flask
-from flask import Flask, jsonify, request
-from flask_restx import Api, Resource, fields, reqparse, Namespace
+from flask import jsonify, request
+from flask_restx import Api, Resource, fields, Namespace
 from flask_cors import CORS
 import sys
 from opensearchpy import OpenSearch, RequestsHttpConnection
-import requests
-import json
 import time
 import urllib3
 from sentence_transformers import SentenceTransformer
 from qdrant_client import QdrantClient
-from qdrant_client.http import models
 from qdrant_client.http.models import Distance, VectorParams
 
 if not os.path.exists("log"):
@@ -30,13 +25,18 @@ if not os.path.exists("log"):
 logger = logging.getLogger("Rotating Log")
 logger.setLevel(logging.DEBUG)
 
-f_format = logging.Formatter('[%(asctime)s][%(levelname)s|%(filename)s:%(lineno)s] --- %(message)s')
+f_format = logging.Formatter(
+    '[%(asctime)s][%(levelname)s|%(filename)s:%(lineno)s] --- %(message)s'
+)
 
 path = "log/opds_mgmt_user.log"
-file_handler = TimedRotatingFileHandler(path,encoding='utf-8',
-                                   when="h",
-                                   interval=1,
-                                   backupCount=24)
+file_handler = TimedRotatingFileHandler(
+    path,
+    encoding='utf-8',
+    when="h",
+    interval=1,
+    backupCount=24
+)
 file_handler.namer = lambda name: name + ".txt"
 file_handler.setFormatter(f_format)
 
@@ -81,30 +81,62 @@ Welcome_NS = Namespace(name="mgmt", description="")
 api.add_namespace(Welcome_NS)
 
 UpdatePWD_NS = Namespace(name="mgmt", description="")
-update_pwd_model = UpdatePWD_NS.model('update_pwd_field', {  # Model 객체 생성
-    'email': fields.String(description='email', required=True, example="guest@abc.cc"),
-    'passwd': fields.String(description='current passwd', required=True, example="xxxx"),
-    'new_passwd': fields.String(description='new passwd', required=True, example="xxxx")
+update_pwd_model = UpdatePWD_NS.model('update_pwd_field', {
+    'email': fields.String(
+        description='email',
+        required=True,
+        example="guest@abc.cc"
+    ),
+    'passwd': fields.String(
+        description='current passwd',
+        required=True,
+        example="xxxx"
+    ),
+    'new_passwd': fields.String(
+        description='new passwd',
+        required=True,
+        example="xxxx"
+    )
 })
 api.add_namespace(UpdatePWD_NS)
 
 UserCode_NS = Namespace(name="mgmt", description="")
-user_email_model = UserCode_NS.model('email_field', {  # Model 객체 생성
-    'email': fields.String(description='email', required=True, example="theprismdata@gmail.com"),
+user_email_model = UserCode_NS.model('email_field', {
+    'email': fields.String(
+        description='email',
+        required=True,
+        example="theprismdata@gmail.com"
+    ),
 })
 api.add_namespace(UserCode_NS)
 
 Append_UserField_NS = Namespace(name="mgmt", description="")
-add_user_model = Append_UserField_NS.model('add_user_field', {  # Model 객체 생성
-    'email': fields.String(description='email', required=True, example="guest@abc.cc"),
-    'new_passwd': fields.String(description='new passwd', required=True, example="xxxx")
+add_user_model = Append_UserField_NS.model('add_user_field', {
+    'email': fields.String(
+        description='email',
+        required=True,
+        example="guest@abc.cc"
+    ),
+    'new_passwd': fields.String(
+        description='new passwd',
+        required=True,
+        example="xxxx"
+    )
 })
 api.add_namespace(Append_UserField_NS)
 
 Delete_User_NS = Namespace(name="mgmt", description="")
-delete_user_model = Delete_User_NS.model('delete_user_field', {  # Model 객체 생성
-    'email': fields.String(description='email', required=True, example="guest@abc.cc"),
-    'passwd': fields.String(description='new passwd', required=True, example="xxxx")
+delete_user_model = Delete_User_NS.model('delete_user_field', {
+    'email': fields.String(
+        description='email',
+        required=True,
+        example="guest@abc.cc"
+    ),
+    'passwd': fields.String(
+        description='new passwd',
+        required=True,
+        example="xxxx"
+    )
 })
 api.add_namespace(Delete_User_NS)
 
@@ -132,7 +164,9 @@ minio_address = minio_info['address']
 accesskey = minio_info['accesskey']
 secretkey = minio_info['secretkey']
 
+
 def make_sha_email(email_addr: str):
+    # theprismdata@gmail.com
     h = hashlib.sha1()
     h.update(email_addr.encode())
     enc_email = h.hexdigest()
@@ -140,23 +174,25 @@ def make_sha_email(email_addr: str):
     enc_email = "e"+enc_email
     return enc_email
 
+
 def get_qdrant_client():
+    # theprismdata@gmail.com
     """Qdrant 클라이언트를 생성합니다."""
     try:
         # 설정에서 값 가져오기
         address = vector_qdrant['address']
         port = vector_qdrant['port']
         api_key = vector_qdrant['api-key']
-        
+
         # 프로토콜 제거하여 순수 호스트명만 추출
         if address.startswith(('http://', 'https://')):
             # 프로토콜 제거 (http:// 또는 https://)
             host = address.split('//')[1].split(':')[0]
         else:
             host = address
-        
+
         logger.info(f"Qdrant 연결 정보: 호스트={host}, 포트={port}")
-        
+
         qdrant_client = QdrantClient(
             host=host,
             port=port,
@@ -165,46 +201,49 @@ def get_qdrant_client():
             https=False,  # SSL 비활성화
             timeout=30
         )
-        
+
         # 간단한 API 호출로 테스트
         collections = qdrant_client.get_collections()
-        logger.info(f"✅ Qdrant 연결 성공! 컬렉션 목록: {collections}")
+        logger.info(f"Qdrant 연결 성공! 컬렉션 목록: {collections}")
         return qdrant_client
 
     except Exception as e:
         logger.error(f"Qdrant 클라이언트 생성 오류: {str(e)}")
         return None
 
+
 def create_qdrant_collection(user_code: str):
+    # theprismdata@gmail.com
     """사용자별 Qdrant 컬렉션을 생성합니다."""
     max_retries = 3
     retry_delay = 2
-    
+
     for attempt in range(max_retries):
         try:
             client = get_qdrant_client()
             if client is None:
-                logger.error(f"Qdrant 클라이언트 생성 실패 (시도 {attempt + 1}/{max_retries})")
+                msg = f"Qdrant 클라이언트 생성 실패 ({attempt + 1}/{max_retries})"
+                logger.error(msg)
                 if attempt < max_retries - 1:
                     time.sleep(retry_delay)
                     continue
                 return False, "Qdrant 클라이언트 생성 실패"
-            
+
             collection_name = user_code.lower()  # 컬렉션명은 소문자로
-            
+
             # BGE-M3 모델의 실제 차원
             embedding_dimension = 1024
             logger.info(f"사용할 임베딩 차원: {embedding_dimension}")
-            
+
             # 컬렉션이 이미 존재하는지 확인
             try:
-                collection_info = client.get_collection(collection_name)
+                client.get_collection(collection_name)
                 logger.info(f"컬렉션 {collection_name}가 이미 존재합니다.")
                 return True, "컬렉션이 이미 존재함"
             except Exception:
                 # 컬렉션이 존재하지 않으면 생성
                 pass
-            
+
             # 컬렉션 생성
             client.create_collection(
                 collection_name=collection_name,
@@ -213,14 +252,15 @@ def create_qdrant_collection(user_code: str):
                     distance=Distance.COSINE
                 )
             )
-            
-            logger.info(f"✅ Qdrant 컬렉션 생성 성공: {collection_name}")
+
+            logger.info(f"Qdrant 컬렉션 생성 성공: {collection_name}")
             logger.info(f"   - 벡터 차원: {embedding_dimension}")
-            logger.info(f"   - 거리 측정: COSINE")
+            logger.info("   - 거리 측정: COSINE")
             return True, "컬렉션 생성 성공"
-            
+
         except Exception as e:
-            logger.error(f"Qdrant 컬렉션 생성 오류 (시도 {attempt + 1}/{max_retries}): {str(e)}")
+            msg = f"Qdrant 컬렉션 생성 오류 ({attempt + 1}/{max_retries})"
+            logger.error(f"{msg}: {str(e)}")
             if attempt < max_retries - 1:
                 logger.info(f"{retry_delay}초 후 재시도...")
                 time.sleep(retry_delay)
@@ -228,36 +268,42 @@ def create_qdrant_collection(user_code: str):
             else:
                 return False, str(e)
 
+
 def delete_qdrant_collection(user_code: str):
+    # theprismdata@gmail.com
     """사용자별 Qdrant 컬렉션을 삭제합니다."""
     try:
         client = get_qdrant_client()
         if client is None:
             return False, "Qdrant 클라이언트 생성 실패"
-        
+
         collection_name = user_code.lower()  # 컬렉션명은 소문자로
-        
+
         # 컬렉션이 존재하는지 확인
         try:
             client.get_collection(collection_name)
         except Exception:
             logger.info(f"컬렉션 {collection_name}가 존재하지 않습니다.")
             return True, "컬렉션이 존재하지 않음"
-        
+
         # 컬렉션 삭제
         client.delete_collection(collection_name)
-        logger.info(f"✅ Qdrant 컬렉션 삭제 성공: {collection_name}")
+        logger.info(f"Qdrant 컬렉션 삭제 성공: {collection_name}")
         return True, "컬렉션 삭제 성공"
-        
+
     except Exception as e:
         logger.error(f"Qdrant 컬렉션 삭제 오류: {str(e)}")
         return False, str(e)
 
+
 def test_qdrant_connection():
+    # theprismdata@gmail.com
     """Qdrant 연결을 테스트합니다."""
     try:
-        logger.info(f"Qdrant 연결 테스트: {vector_qdrant['address']}:{vector_qdrant['port']}")
-        
+        addr = vector_qdrant['address']
+        port = vector_qdrant['port']
+        logger.info(f"Qdrant 연결 테스트: {addr}:{port}")
+
         client = get_qdrant_client()
         if client:
             collections = client.get_collections()
@@ -265,18 +311,23 @@ def test_qdrant_connection():
             return True, "연결 성공"
         else:
             return False, "클라이언트 생성 실패"
-            
+
     except Exception as e:
         logger.error(f"Qdrant 연결 테스트 실패: {str(e)}")
         return False, str(e)
 
+
 def get_opensearch_client():
+    # theprismdata@gmail.com
     """OpenSearch 클라이언트를 생성합니다."""
     try:
         urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-        
+
         client = OpenSearch(
-            hosts=[{'host': vector_opensearch['address'], 'port': vector_opensearch['port']}],
+            hosts=[{
+                'host': vector_opensearch['address'],
+                'port': vector_opensearch['port']
+            }],
             http_auth=(vector_opensearch['id'], vector_opensearch['pwd']),
             http_compress=True,
             use_ssl=True,
@@ -287,17 +338,20 @@ def get_opensearch_client():
             max_retries=3,
             connection_class=RequestsHttpConnection
         )
-        
+
         # 연결 테스트
         info = client.info()
-        logger.info(f"✅ OpenSearch 연결 성공: {info.get('version', {}).get('number', 'unknown')}")
+        version = info.get('version', {}).get('number', 'unknown')
+        logger.info(f"OpenSearch 연결 성공: {version}")
         return client
-        
+
     except Exception as e:
         logger.error(f"OpenSearch 클라이언트 생성 오류: {str(e)}")
         return None
 
+
 def get_bge_m3_dimension():
+    # theprismdata@gmail.com
     """BGE-M3 모델의 실제 차원을 동적으로 감지합니다."""
     try:
         model_name = "BAAI/bge-m3"
@@ -307,30 +361,35 @@ def get_bge_m3_dimension():
         logger.info(f"BGE-M3 모델 실제 차원: {actual_dimension}")
         return actual_dimension
     except Exception as e:
-        logger.warning(f"BGE-M3 차원 감지 실패, 기본값 1024 사용: {str(e)}")
+        msg = "BGE-M3 차원 감지 실패, 기본값 1024 사용"
+        logger.warning(f"{msg}: {str(e)}")
         return 1024
 
+
 def create_opensearch_index(user_code: str):
+    # theprismdata@gmail.com
     """사용자별 OpenSearch 인덱스를 생성합니다."""
     max_retries = 3
     retry_delay = 2
-    
+
     for attempt in range(max_retries):
         try:
             client = get_opensearch_client()
             if client is None:
-                logger.error(f"OpenSearch 클라이언트 생성 실패 (시도 {attempt + 1}/{max_retries})")
+                msg = f"OpenSearch 클라이언트 생성 실패 ({attempt + 1}/"
+                msg += f"{max_retries})"
+                logger.error(msg)
                 if attempt < max_retries - 1:
                     time.sleep(retry_delay)
                     continue
                 return False, "OpenSearch 클라이언트 생성 실패"
-            
+
             index_name = user_code.lower()  # 인덱스명은 소문자로
-            
+
             # BGE-M3 모델의 실제 차원 감지
-            embedding_dimension = 1024 #get_bge_m3_dimension()
+            embedding_dimension = 1024  # get_bge_m3_dimension()
             logger.info(f"사용할 임베딩 차원: {embedding_dimension}")
-            
+
             # 인덱스 매핑 설정 (동적 차원 적용)
             index_mapping = {
                 "settings": {
@@ -370,35 +429,45 @@ def create_opensearch_index(user_code: str):
                     }
                 }
             }
-            
+
             # 인덱스가 이미 존재하는지 확인
             if client.indices.exists(index=index_name):
                 # 기존 인덱스 매핑 확인
                 try:
                     mapping = client.indices.get_mapping(index=index_name)
-                    existing_dimension = mapping[index_name]['mappings']['properties']['vector']['dimension']
-                    
+                    props = mapping[index_name]['mappings']['properties']
+                    existing_dimension = props['vector']['dimension']
+
                     if existing_dimension != embedding_dimension:
-                        logger.warning(f"기존 인덱스 차원({existing_dimension})과 현재 모델 차원({embedding_dimension})이 다릅니다.")
-                        logger.warning("인덱스를 재생성하려면 수동으로 삭제 후 다시 생성하세요.")
+                        msg = f"기존 인덱스 차원({existing_dimension})과 "
+                        msg += f"현재 모델 차원({embedding_dimension})이 다릅니다."
+                        logger.warning(msg)
+                        msg2 = "인덱스를 재생성하려면 수동으로 삭제 후 "
+                        msg2 += "다시 생성하세요."
+                        logger.warning(msg2)
                     else:
-                        logger.info(f"인덱스 {index_name}가 이미 존재하고 차원이 일치합니다.")
+                        msg = f"인덱스 {index_name}가 이미 존재하고 "
+                        msg += "차원이 일치합니다."
+                        logger.info(msg)
                 except Exception as mapping_error:
-                    logger.warning(f"기존 인덱스 매핑 확인 실패: {str(mapping_error)}")
-                
+                    msg = f"기존 인덱스 매핑 확인 실패: {str(mapping_error)}"
+                    logger.warning(msg)
+
                 return True, "인덱스가 이미 존재함"
-            
+
             # 인덱스 생성
-            response = client.indices.create(index=index_name, body=index_mapping)
-            logger.info(f"✅ OpenSearch 인덱스 생성 성공: {index_name}")
+            resp = client.indices.create(index=index_name, body=index_mapping)
+            logger.info(f"OpenSearch 인덱스 생성 성공: {index_name}")
             logger.info(f"   - 벡터 차원: {embedding_dimension}")
-            logger.info(f"   - 벡터 타입: knn_vector")
-            logger.info(f"   - 알고리즘: HNSW (nmslib)")
-            logger.info(f"   - 응답: {response.get('acknowledged', False)}")
+            logger.info("   - 벡터 타입: knn_vector")
+            logger.info("   - 알고리즘: HNSW (nmslib)")
+            logger.info(f"   - 응답: {resp.get('acknowledged', False)}")
             return True, "인덱스 생성 성공"
-            
+
         except Exception as e:
-            logger.error(f"OpenSearch 인덱스 생성 오류 (시도 {attempt + 1}/{max_retries}): {str(e)}")
+            msg = f"OpenSearch 인덱스 생성 오류 ({attempt + 1}/"
+            msg += f"{max_retries}): {str(e)}"
+            logger.error(msg)
             if attempt < max_retries - 1:
                 logger.info(f"{retry_delay}초 후 재시도...")
                 time.sleep(retry_delay)
@@ -406,34 +475,40 @@ def create_opensearch_index(user_code: str):
             else:
                 return False, str(e)
 
+
 def delete_opensearch_index(user_code: str):
+    # theprismdata@gmail.com
     """사용자별 OpenSearch 인덱스를 삭제합니다."""
     try:
         client = get_opensearch_client()
         if client is None:
             return False, "OpenSearch 클라이언트 생성 실패"
-        
+
         index_name = user_code.lower()  # 인덱스명은 소문자로
-        
+
         # 인덱스가 존재하는지 확인
         if not client.indices.exists(index=index_name):
             logger.info(f"인덱스 {index_name}가 존재하지 않습니다.")
             return True, "인덱스가 존재하지 않음"
-        
+
         # 인덱스 삭제
-        response = client.indices.delete(index=index_name)
+        client.indices.delete(index=index_name)
         logger.info(f"OpenSearch 인덱스 삭제 성공: {index_name}")
         return True, "인덱스 삭제 성공"
-        
+
     except Exception as e:
         logger.error(f"OpenSearch 인덱스 삭제 오류: {str(e)}")
         return False, str(e)
 
+
 def test_opensearch_connection():
+    # theprismdata@gmail.com
     """OpenSearch 연결을 테스트합니다."""
     try:
-        logger.info(f"OpenSearch 연결 테스트: {vector_opensearch['address']}:{vector_opensearch['port']}")
-        
+        addr = vector_opensearch['address']
+        port = vector_opensearch['port']
+        logger.info(f"OpenSearch 연결 테스트: {addr}:{port}")
+
         client = get_opensearch_client()
         if client:
             health = client.cluster.health()
@@ -441,12 +516,14 @@ def test_opensearch_connection():
             return True, "연결 성공"
         else:
             return False, "클라이언트 생성 실패"
-            
+
     except Exception as e:
         logger.error(f"OpenSearch 연결 테스트 실패: {str(e)}")
         return False, str(e)
 
+
 def get_usercode_by_username(input_user: str):
+    # theprismdata@gmail.com
     opds_sysdb_conn = pymysql.connect(
         user=opds_system_db["id"],
         password=opds_system_db["pwd"],
@@ -455,7 +532,8 @@ def get_usercode_by_username(input_user: str):
         port=opds_system_db["port"]
     )
     try:
-        sql = f'SELECT `id`, user_code FROM tb_user WHERE email="{input_user}"'  # 대상 파일 선택
+        sql = 'SELECT `id`, user_code FROM tb_user '
+        sql += f'WHERE email="{input_user}"'
         cs = opds_sysdb_conn.cursor()
         cs.execute(sql)
         rs = cs.fetchall()
@@ -471,7 +549,9 @@ def get_usercode_by_username(input_user: str):
     except Exception as e:
         return -1, str(e)
 
+
 def check_exist_by_username(input_user: str, input_password: str):
+    # theprismdata@gmail.com
     opds_sysdb_conn = pymysql.connect(
         user=opds_system_db["id"],
         password=opds_system_db["pwd"],
@@ -479,7 +559,8 @@ def check_exist_by_username(input_user: str, input_password: str):
         host=opds_system_db["address"],
         port=opds_system_db["port"]
     )
-    sql = f'SELECT `id`, email, password FROM tb_user WHERE email="{input_user}"'  # 대상 파일 선택
+    sql = 'SELECT `id`, email, password FROM tb_user '
+    sql += f'WHERE email="{input_user}"'
     cs = opds_sysdb_conn.cursor()
     cs.execute(sql)
     rs = cs.fetchall()
@@ -500,7 +581,9 @@ def check_exist_by_username(input_user: str, input_password: str):
     else:
         return 1  # 해당 사용자 없음.
 
+
 def check_exist_by_email(input_email: str, input_password: str):
+    # theprismdata@gmail.com
     try:
         opds_sysdb_conn = pymysql.connect(
             user=opds_system_db["id"],
@@ -509,7 +592,8 @@ def check_exist_by_email(input_email: str, input_password: str):
             host=opds_system_db["address"],
             port=opds_system_db["port"]
         )
-        sql = f'SELECT `id`, password FROM tb_user WHERE email="{input_email}"'  # 대상 파일 선택
+        sql = 'SELECT `id`, password FROM tb_user '
+        sql += f'WHERE email="{input_email}"'
         cs = opds_sysdb_conn.cursor()
         cs.execute(sql)
         rs = cs.fetchall()
@@ -524,7 +608,7 @@ def check_exist_by_email(input_email: str, input_password: str):
             h.update(input_password.encode())
             desc_passwd = h.hexdigest()
             if desc_passwd == rdb_password:
-                return 0, None  #사용자 암호 인증 완료
+                return 0, None  # 사용자 암호 인증 완료
             else:
                 return -1, "Password error"  # 암호 오류
         else:
@@ -532,11 +616,14 @@ def check_exist_by_email(input_email: str, input_password: str):
     except Exception as e:
         return -2, f"DB Error {str(e)}"  # DB오류
 
+
 def build_actual_response(response):
+    # theprismdata@gmail.com
     response.headers.add("Access-Control-Allow-Origin", "*")
     response.headers.add('Access-Control-Allow-Headers', "*")
     response.headers.add('Access-Control-Allow-Methods', "*")
     return response
+
 
 """
 MariaDB table 생성 쿼리
@@ -554,24 +641,26 @@ CREATE TABLE `tb_user` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 """
 
+
 @Welcome_NS.route('/')
 @Welcome_NS.response(400, 'BadRequest')
 @Welcome_NS.response(500, 'Internal Server Error')
 @Welcome_NS.response(503, 'Service Unavailable')
-# test api
 class Intro(Resource):
+    # theprismdata@gmail.com
     def post(self):
         """
         Welcome message
         """
         return 'Hello~ This is OPenDocuSea Management System'
 
+
 @Delete_User_NS.route('/delete_user')
 @Delete_User_NS.response(400, 'BadRequest')
 @Delete_User_NS.response(500, 'Internal Server Error')
 @Delete_User_NS.response(503, 'Service Unavailable')
-# test api
 class DeleteUser(Resource):
+    # theprismdata@gmail.com
     @UpdatePWD_NS.expect(delete_user_model)
     def post(self):
         """
@@ -590,32 +679,31 @@ class DeleteUser(Resource):
         email = param["email"]
         passwd = param["passwd"]
 
-        auth_status, msg = check_exist_by_email(input_email=email, input_password=passwd)
+        auth_status, msg = check_exist_by_email(
+            input_email=email,
+            input_password=passwd
+        )
         if auth_status == 0:  # 사용자가 있는 경우
             auth_status, msg = self.delete_user(email=email)
             if auth_status == 0:
-                json_rtn = {"auth": True,
-                            "status": f"ok"}
+                json_rtn = {"auth": True, "status": "ok"}
                 logger.debug(f"rtn : {json_rtn}")
                 return build_actual_response(jsonify(json_rtn))
             else:
-                json_rtn = {"auth": True,
-                            "status": f"{msg}"}
+                json_rtn = {"auth": True, "status": msg}
                 logger.debug(f"rtn : {json_rtn}")
                 return json_rtn, 401
         elif auth_status == 1:
-            json_rtn = {"auth": False,
-                        "status": f"No user"}
+            json_rtn = {"auth": False, "status": "No user"}
             logger.debug(f"rtn : {json_rtn}")
             return json_rtn, 401
         elif auth_status == -1:
-            json_rtn = {"auth": False,
-                        "status": f"Password error"}
+            json_rtn = {"auth": False, "status": "Password error"}
             logger.debug(f"rtn : {json_rtn}")
             return json_rtn, 403
 
-
     def delete_user(self, email):
+        # theprismdata@gmail.com
         """
         user remove from mariadb, minio, pgvector, opensearch
         :param email:
@@ -623,7 +711,7 @@ class DeleteUser(Resource):
         :return:
         """
         mail_sha_code = make_sha_email(email)
-        
+
         try:
             mariadb_conn = pymysql.connect(
                 user=opds_system_db["id"],
@@ -669,28 +757,33 @@ class DeleteUser(Resource):
             print('PGVector Connection critical error')
             print(str(e))
             return -1, str(e)
-        
+
         # OpenSearch 인덱스 삭제 (선택사항)
         try:
             success, msg = delete_opensearch_index(mail_sha_code)
             if success:
                 logger.info(f"OpenSearch 인덱스 삭제 성공: {mail_sha_code}")
             else:
-                logger.warning(f"OpenSearch 인덱스 삭제 실패하지만 계속 진행: {msg}")
+                msg2 = f"OpenSearch 인덱스 삭제 실패하지만 계속 진행: {msg}"
+                logger.warning(msg2)
         except Exception as e:
-            logger.warning(f"OpenSearch 오류 발생하지만 계속 진행: {str(e)}")
-        
+            msg3 = f"OpenSearch 오류 발생하지만 계속 진행: {str(e)}"
+            logger.warning(msg3)
+
         # Qdrant 컬렉션 삭제 (선택사항)
         try:
             success, msg = delete_qdrant_collection(mail_sha_code)
             if success:
                 logger.info(f"Qdrant 컬렉션 삭제 성공: {mail_sha_code}")
             else:
-                logger.warning(f"Qdrant 컬렉션 삭제 실패하지만 계속 진행: {msg}")
+                msg4 = f"Qdrant 컬렉션 삭제 실패하지만 계속 진행: {msg}"
+                logger.warning(msg4)
         except Exception as e:
-            logger.warning(f"Qdrant 오류 발생하지만 계속 진행: {str(e)}")
-            
+            msg5 = f"Qdrant 오류 발생하지만 계속 진행: {str(e)}"
+            logger.warning(msg5)
+
         return 0, None
+
 
 @UpdatePWD_NS.route('/update_password')
 @UpdatePWD_NS.response(400, 'BadRequest')
@@ -716,8 +809,11 @@ class UpdatePassword(Resource):
         email = param["email"]
         passwd = param["passwd"]
         new_passwd = param["new_passwd"]
-        status, msg = self.update_password(user_email=email, user_passwd=passwd,
-                                      new_passwd=new_passwd)
+        status, msg = self.update_password(
+            user_email=email,
+            user_passwd=passwd,
+            new_passwd=new_passwd
+        )
         if status != 0:
             json_rtn = {"auth": False,
                         "status": f"User info is incorrect {msg}"}
@@ -731,7 +827,11 @@ class UpdatePassword(Resource):
             return build_actual_response(jsonify(json_rtn))
 
     def update_password(self, user_email, user_passwd, new_passwd):
-        auth_status, _ = check_exist_by_email(input_email=user_email, input_password=user_passwd)
+        # theprismdata@gmail.com
+        auth_status, _ = check_exist_by_email(
+            input_email=user_email,
+            input_password=user_passwd
+        )
         err_msg = ''
         if auth_status == 0:  # 사용자가 있는 경우
             try:
@@ -747,7 +847,8 @@ class UpdatePassword(Resource):
                 h = hashlib.sha512()
                 h.update(new_passwd.encode())
                 encode_passwd = h.hexdigest()
-                sql = f"UPDATE tb_user SET password='{encode_passwd}' WHERE email='{user_email}'"
+                sql = f"UPDATE tb_user SET password='{encode_passwd}' "
+                sql += f"WHERE email='{user_email}'"
                 cs.execute(sql)
                 mariadb_conn.commit()
 
@@ -761,11 +862,13 @@ class UpdatePassword(Resource):
         else:
             return -1, err_msg
 
+
 @UserCode_NS.route('/sync_user')
 @UserCode_NS.response(400, 'BadRequest')
 @UserCode_NS.response(500, 'Internal Server Error')
 @UserCode_NS.response(503, 'Service Unavailable')
 class SyncUser(Resource):
+    # theprismdata@gmail.com
     @UserCode_NS.expect(user_email_model)
     def post(self):
         """
@@ -787,22 +890,29 @@ class SyncUser(Resource):
         logger.debug(f"sync_user:{request}")
         param = request.json
         email = param["email"]
-        
+
         # 1. MariaDB에서 사용자 정보 확인
         status, user_info = self.get_user_info_from_mariadb(email)
         if status != 0:
-            return {"success": False, "error": "User not found in MariaDB"}, 404
-            
+            msg = "User not found in MariaDB"
+            return {"success": False, "error": msg}, 404
+
         # 2. 각 시스템 상태 확인 및 동기화
         synced = []
         failed = []
         skipped = []
-        
+
         try:
             # MinIO 확인 및 동기화
             mail_sha_code = make_sha_email(email)
-            minio_client = Minio(minio_address, access_key=accesskey, secret_key=secretkey, secure=False)
-            if mail_sha_code not in [bucket.name for bucket in minio_client.list_buckets()]:
+            minio_client = Minio(
+                minio_address,
+                access_key=accesskey,
+                secret_key=secretkey,
+                secure=False
+            )
+            buckets = [bucket.name for bucket in minio_client.list_buckets()]
+            if mail_sha_code not in buckets:
                 try:
                     minio_client.make_bucket(mail_sha_code)
                     synced.append("minio")
@@ -811,43 +921,46 @@ class SyncUser(Resource):
                     failed.append("minio")
             else:
                 skipped.append("minio")
-                
+
             # PGVector 확인 및 동기화
-            try:
-                vector_db = psycopg2.connect(
-                    host=vector_postgres['address'],
-                    dbname=vector_postgres['database'],
-                    user=vector_postgres['id'],
-                    password=vector_postgres['pwd'],
-                    port=vector_postgres['port']
-                )
-                vt_cs = vector_db.cursor()
-                vt_cs.execute(f"SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_name = '{mail_sha_code}')")
-                exists = vt_cs.fetchone()[0]
-                
-                if not exists:
-                    create_table_sql = f'''CREATE TABLE public."{mail_sha_code}" (
-                        "source" varchar(512) NULL,
-                        "text" text NULL,
-                        vector public.vector NULL,
-                        id serial4 NOT NULL,
-                        doc_id int4 NULL,
-                        CONSTRAINT {mail_sha_code}_pk PRIMARY KEY (id)
-                    );'''
-                    vt_cs.execute(create_table_sql)
-                    vector_db.commit()
-                    synced.append("pgvector")
-                else:
-                    skipped.append("pgvector")
-                vector_db.close()
-            except Exception as e:
-                logger.error(f"PGVector 동기화 실패: {str(e)}")
-                failed.append("pgvector")
-                
+            # try:
+            #     vector_db = psycopg2.connect(
+            #         host=vector_postgres['address'],
+            #         dbname=vector_postgres['database'],
+            #         user=vector_postgres['id'],
+            #         password=vector_postgres['pwd'],
+            #         port=vector_postgres['port']
+            #     )
+            #     vt_cs = vector_db.cursor()
+            #     sql = "SELECT EXISTS (SELECT FROM information_schema.tables "
+            #     sql += f"WHERE table_name = '{mail_sha_code}')"
+            #     vt_cs.execute(sql)
+            #     exists = vt_cs.fetchone()[0]
+
+            #     if not exists:
+            #         sql_tbl = f'''CREATE TABLE public."{mail_sha_code}" (
+            #             "source" varchar(512) NULL,
+            #             "text" text NULL,
+            #             vector public.vector NULL,
+            #             id serial4 NOT NULL,
+            #             doc_id int4 NULL,
+            #             CONSTRAINT {mail_sha_code}_pk PRIMARY KEY (id)
+            #         );'''
+            #         vt_cs.execute(sql_tbl)
+            #         vector_db.commit()
+            #         synced.append("pgvector")
+            #     else:
+            #         skipped.append("pgvector")
+            #     vector_db.close()
+            # except Exception as e:
+            #     logger.error(f"PGVector 동기화 실패: {str(e)}")
+            #     failed.append("pgvector")
+
             # OpenSearch 확인 및 동기화
             try:
                 client = get_opensearch_client()
-                if client and not client.indices.exists(index=mail_sha_code.lower()):
+                idx_exists = client.indices.exists(index=mail_sha_code.lower())
+                if client and not idx_exists:
                     success, msg = create_opensearch_index(mail_sha_code)
                     if success:
                         synced.append("opensearch")
@@ -858,13 +971,14 @@ class SyncUser(Resource):
             except Exception as e:
                 logger.error(f"OpenSearch 동기화 실패: {str(e)}")
                 failed.append("opensearch")
-                
+
             # Qdrant 확인 및 동기화
             try:
                 client = get_qdrant_client()
                 if client:
                     collections = client.get_collections()
-                    if mail_sha_code.lower() not in [col.name for col in collections.collections]:
+                    col_names = [col.name for col in collections.collections]
+                    if mail_sha_code.lower() not in col_names:
                         success, msg = create_qdrant_collection(mail_sha_code)
                         if success:
                             synced.append("qdrant")
@@ -875,19 +989,20 @@ class SyncUser(Resource):
             except Exception as e:
                 logger.error(f"Qdrant 동기화 실패: {str(e)}")
                 failed.append("qdrant")
-                
+
             return {
                 "success": True,
                 "synced_systems": synced,
                 "failed_systems": failed,
                 "skipped_systems": skipped
             }
-            
+
         except Exception as e:
             logger.error(f"동기화 중 오류 발생: {str(e)}")
             return {"success": False, "error": str(e)}, 500
-    
+
     def get_user_info_from_mariadb(self, email):
+        # theprismdata@gmail.com
         """MariaDB에서 사용자 정보를 가져옵니다."""
         try:
             mariadb_conn = pymysql.connect(
@@ -898,11 +1013,12 @@ class SyncUser(Resource):
                 port=opds_system_db["port"]
             )
             cs = mariadb_conn.cursor()
-            sql = f'SELECT id, email, password, user_code FROM tb_user WHERE email="{email}"'
+            sql = 'SELECT id, email, password, user_code FROM tb_user '
+            sql += f'WHERE email="{email}"'
             cs.execute(sql)
             result = cs.fetchone()
             mariadb_conn.close()
-            
+
             if result:
                 return 0, {
                     "id": result[0],
@@ -915,11 +1031,13 @@ class SyncUser(Resource):
             logger.error(f"MariaDB 사용자 정보 조회 오류: {str(e)}")
             return -1, str(e)
 
+
 @UserCode_NS.route('/get_usercode')
 @UserCode_NS.response(400, 'BadRequest')
 @UserCode_NS.response(500, 'Internal Server Error')
 @UserCode_NS.response(503, 'Service Unavailable')
 class UserCode(Resource):
+    # theprismdata@gmail.com
     @UserCode_NS.expect(user_email_model)
     def post(self):
         """
@@ -944,7 +1062,7 @@ class UserCode(Resource):
         else:
             json_rtn = {"email": f"User email is incorrect {user_code}"}
             logger.debug(f"rtn : {json_rtn}")
-            return {"email": f"User email is incorrect"}, 403
+            return {"email": "User email is incorrect"}, 403
 
 
 @Append_UserField_NS.route('/add_user')
@@ -952,6 +1070,7 @@ class UserCode(Resource):
 @Append_UserField_NS.response(500, 'Internal Server Error')
 @Append_UserField_NS.response(503, 'Service Unavailable')
 class RegisterUser(Resource):
+    # theprismdata@gmail.com
     @Append_UserField_NS.expect(add_user_model)
     def post(self):
         """
@@ -980,33 +1099,29 @@ class RegisterUser(Resource):
 
         logger.debug(f"add_user param: user_email : {email} passwd {passwd}")
         sts_code, msg = self.add_user(user_email=email, user_passwd=passwd)
-        #사용자가 없어서 성공하면 0, ok
-        #그외 : 사용자가 존재하거나, 암호가 틀린경우
+        # 사용자가 없어서 성공하면 0, ok
+        # 그외 : 사용자가 존재하거나, 암호가 틀린경우
         logger.debug(f"rtn sts_code : {sts_code} msg {msg}")
-        if sts_code == -2: #DB Error
-            json_rtn = {"auth": False,
-                        "status": msg}
+        if sts_code == -2:  # DB Error
+            json_rtn = {"auth": False, "status": msg}
             logger.debug(f"rtn : {json_rtn}")
             return json_rtn, 500
-        elif sts_code == -1: #Auth Fail
-            json_rtn = {"auth": False,
-                        "status": "Password is incorrect"}
+        elif sts_code == -1:  # Auth Fail
+            json_rtn = {"auth": False, "status": "Password is incorrect"}
             logger.debug(f"rtn : {json_rtn}")
             return json_rtn, 403
-        elif sts_code == 1: #User exist
-            json_rtn = {"auth": False,
-                        "status": msg}
+        elif sts_code == 1:  # User exist
+            json_rtn = {"auth": False, "status": msg}
             logger.debug(f"rtn : {json_rtn}")
             return json_rtn, 403
         elif sts_code == 0:
-            json_rtn = {"auth": True,
-                        "status": "ok"}
+            json_rtn = {"auth": True, "status": "ok"}
             logger.debug(f"rtn : {json_rtn}")
             print(f"rtn : {json_rtn}")
             return build_actual_response(jsonify(json_rtn))
 
-
     def check_user_exists_all_systems(self, user_email):
+        # theprismdata@gmail.com
         """모든 시스템에서 사용자 존재 여부를 확인합니다."""
         mail_sha_code = make_sha_email(user_email)
         exists = {
@@ -1016,7 +1131,7 @@ class RegisterUser(Resource):
             'opensearch': False,
             'qdrant': False
         }
-        
+
         # MariaDB 확인
         try:
             mariadb_conn = pymysql.connect(
@@ -1038,8 +1153,14 @@ class RegisterUser(Resource):
 
         # MinIO 확인
         try:
-            minio_client = Minio(minio_address, access_key=accesskey, secret_key=secretkey, secure=False)
-            exists['minio'] = mail_sha_code in [bucket.name for bucket in minio_client.list_buckets()]
+            minio_client = Minio(
+                minio_address,
+                access_key=accesskey,
+                secret_key=secretkey,
+                secure=False
+            )
+            buckets = [bucket.name for bucket in minio_client.list_buckets()]
+            exists['minio'] = mail_sha_code in buckets
         except Exception as e:
             logger.error(f"MinIO 사용자 확인 오류: {str(e)}")
             return False, f"MinIO Error: {str(e)}"
@@ -1054,7 +1175,9 @@ class RegisterUser(Resource):
                 port=vector_postgres['port']
             )
             vt_cs = vector_db.cursor()
-            vt_cs.execute(f"SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_name = '{mail_sha_code}')")
+            sql = "SELECT EXISTS (SELECT FROM information_schema.tables "
+            sql += f"WHERE table_name = '{mail_sha_code}')"
+            vt_cs.execute(sql)
             exists['pgvector'] = vt_cs.fetchone()[0]
             vector_db.close()
         except Exception as e:
@@ -1065,7 +1188,8 @@ class RegisterUser(Resource):
         try:
             client = get_opensearch_client()
             if client:
-                exists['opensearch'] = client.indices.exists(index=mail_sha_code.lower())
+                idx = mail_sha_code.lower()
+                exists['opensearch'] = client.indices.exists(index=idx)
         except Exception as e:
             logger.warning(f"OpenSearch 사용자 확인 오류 (무시됨): {str(e)}")
 
@@ -1074,7 +1198,8 @@ class RegisterUser(Resource):
             client = get_qdrant_client()
             if client:
                 collections = client.get_collections()
-                exists['qdrant'] = mail_sha_code.lower() in [col.name for col in collections.collections]
+                col_names = [col.name for col in collections.collections]
+                exists['qdrant'] = mail_sha_code.lower() in col_names
         except Exception as e:
             logger.warning(f"Qdrant 사용자 확인 오류 (무시됨): {str(e)}")
 
@@ -1083,15 +1208,16 @@ class RegisterUser(Resource):
         for system, exists_flag in exists.items():
             if exists_flag:
                 inconsistent.append(system)
-        
+
         if inconsistent:
             return True, f"User exists in: {', '.join(inconsistent)}"
         return False, None
 
     def cleanup_user(self, user_email):
+        # theprismdata@gmail.com
         """사용자 정보를 모든 시스템에서 제거합니다."""
         mail_sha_code = make_sha_email(user_email)
-        
+
         # MariaDB 삭제
         try:
             mariadb_conn = pymysql.connect(
@@ -1111,8 +1237,14 @@ class RegisterUser(Resource):
 
         # MinIO 삭제
         try:
-            minio_client = Minio(minio_address, access_key=accesskey, secret_key=secretkey, secure=False)
-            if mail_sha_code in [bucket.name for bucket in minio_client.list_buckets()]:
+            minio_client = Minio(
+                minio_address,
+                access_key=accesskey,
+                secret_key=secretkey,
+                secure=False
+            )
+            buckets = [bucket.name for bucket in minio_client.list_buckets()]
+            if mail_sha_code in buckets:
                 minio_client.remove_bucket(mail_sha_code)
         except Exception as e:
             logger.error(f"MinIO 사용자 삭제 오류: {str(e)}")
@@ -1146,6 +1278,7 @@ class RegisterUser(Resource):
             logger.error(f"Qdrant 사용자 삭제 오류: {str(e)}")
 
     def add_user(self, user_email, user_passwd):
+        # theprismdata@gmail.com
         """사용자를 추가합니다."""
         mail_sha_code = make_sha_email(user_email)
         systems_status = {
@@ -1153,9 +1286,9 @@ class RegisterUser(Resource):
             'minio': {'exists': False, 'required': True},
             'pgvector': {'exists': False, 'required': True},
             'opensearch': {'exists': False, 'required': True},
-            'qdrant': {'exists': False, 'required':True}
+            'qdrant': {'exists': False, 'required': True}
         }
-        
+
         # 1. 각 시스템별 사용자 존재 여부 확인
         try:
             # MariaDB 확인
@@ -1174,40 +1307,55 @@ class RegisterUser(Resource):
             mariadb_conn.close()
 
             # MinIO 확인
-            minio_client = Minio(minio_address, access_key=accesskey, secret_key=secretkey, secure=False)
-            systems_status['minio']['exists'] = mail_sha_code in [bucket.name for bucket in minio_client.list_buckets()]
+            minio_client = Minio(
+                minio_address,
+                access_key=accesskey,
+                secret_key=secretkey,
+                secure=False
+            )
+            buckets = [bucket.name for bucket in minio_client.list_buckets()]
+            systems_status['minio']['exists'] = mail_sha_code in buckets
 
             # PGVector 확인
-            vector_db = psycopg2.connect(
-                host=vector_postgres['address'],
-                dbname=vector_postgres['database'],
-                user=vector_postgres['id'],
-                password=vector_postgres['pwd'],
-                port=vector_postgres['port']
-            )
-            vt_cs = vector_db.cursor()
-            vt_cs.execute(f"SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_name = '{mail_sha_code}')")
-            systems_status['pgvector']['exists'] = vt_cs.fetchone()[0]
-            vector_db.close()
+            # theprismdata@gmail.com - pgvector 접근 비활성화
+            # vector_db = psycopg2.connect(
+            #     host=vector_postgres['address'],
+            #     dbname=vector_postgres['database'],
+            #     user=vector_postgres['id'],
+            #     password=vector_postgres['pwd'],
+            #     port=vector_postgres['port']
+            # )
+            # vt_cs = vector_db.cursor()
+            # sql = "SELECT EXISTS (SELECT FROM information_schema.tables "
+            # sql += f"WHERE table_name = '{mail_sha_code}')"
+            # vt_cs.execute(sql)
+            # systems_status['pgvector']['exists'] = vt_cs.fetchone()[0]
+            # vector_db.close()
 
             # OpenSearch 확인
             client = get_opensearch_client()
             if client:
-                systems_status['opensearch']['exists'] = client.indices.exists(index=mail_sha_code.lower())
+                idx = mail_sha_code.lower()
+                systems_status['opensearch']['exists'] = (
+                    client.indices.exists(index=idx)
+                )
 
             # Qdrant 확인
             client = get_qdrant_client()
             if client:
                 collections = client.get_collections()
-                systems_status['qdrant']['exists'] = mail_sha_code.lower() in [col.name for col in collections.collections]
+                col_names = [col.name for col in collections.collections]
+                systems_status['qdrant']['exists'] = (
+                    mail_sha_code.lower() in col_names
+                )
 
         except Exception as e:
             logger.error(f"시스템 상태 확인 중 오류 발생: {str(e)}")
             return -2, f"Error checking systems: {str(e)}"
 
-        # # 2. 필수 시스템 중 하나라도 존재하면 사용자가 이미 있는 것으로 판단
-        existing_systems = [sys for sys, status in systems_status.items() 
-                          if status['exists'] and status['required']]
+        # 2. 필수 시스템 중 하나라도 존재하면 사용자가 이미 있는 것으로 판단
+        # existing_systems = [sys for sys, status in systems_status.items()
+        #                   if status['exists'] and status['required']]
         # if existing_systems:
         #     return 1, f"User exists in: {', '.join(existing_systems)}"
 
@@ -1226,7 +1374,8 @@ class RegisterUser(Resource):
                 h = hashlib.sha512()
                 h.update(user_passwd.encode())
                 encode_passwd = h.hexdigest()
-                sql = "INSERT INTO tb_user (email, password, user_code) VALUES (%s, %s, %s)"
+                sql = "INSERT INTO tb_user "
+                sql += "(email, password, user_code) VALUES (%s, %s, %s)"
                 cs.execute(sql, (user_email, encode_passwd, mail_sha_code))
                 mariadb_conn.commit()
                 mariadb_conn.close()
@@ -1234,59 +1383,72 @@ class RegisterUser(Resource):
 
             # MinIO 추가
             if not systems_status['minio']['exists']:
-                minio_client = Minio(minio_address, access_key=accesskey, secret_key=secretkey, secure=False)
+                minio_client = Minio(
+                    minio_address,
+                    access_key=accesskey,
+                    secret_key=secretkey,
+                    secure=False
+                )
                 minio_client.make_bucket(mail_sha_code)
                 logger.info(f"MinIO에 버킷 생성됨: {mail_sha_code}")
 
             # PGVector 추가
-            if not systems_status['pgvector']['exists']:
-                vector_db = psycopg2.connect(
-                    host=vector_postgres['address'],
-                    dbname=vector_postgres['database'],
-                    user=vector_postgres['id'],
-                    password=vector_postgres['pwd'],
-                    port=vector_postgres['port']
-                )
-                vt_cs = vector_db.cursor()
-                
-                # vector 확장 존재 여부 확인 및 등록
-                vt_cs.execute("SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector')")
-                vector_exists = vt_cs.fetchone()[0]
-                if not vector_exists:
-                    logger.info("vector 확장 등록 시작")
-                    vt_cs.execute("CREATE EXTENSION IF NOT EXISTS vector")
-                    vector_db.commit()
-                    logger.info("vector 확장 등록 완료")
-                
-                # 테이블 생성
-                create_table_sql = f'''CREATE TABLE public."{mail_sha_code}" (
-                    "source" varchar(512) NULL,
-                    "text" text NULL,
-                    vector vector NULL,
-                    id serial4 NOT NULL,
-                    doc_id int4 NULL,
-                    CONSTRAINT {mail_sha_code}_pk PRIMARY KEY (id)
-                );'''
-                vt_cs.execute(create_table_sql)
-                vector_db.commit()
-                vector_db.close()
-                logger.info(f"PGVector에 테이블 생성됨: {mail_sha_code}")
+            # theprismdata@gmail.com - pgvector 접근 비활성화
+            # if not systems_status['pgvector']['exists']:
+            #     vector_db = psycopg2.connect(
+            #         host=vector_postgres['address'],
+            #         dbname=vector_postgres['database'],
+            #         user=vector_postgres['id'],
+            #         password=vector_postgres['pwd'],
+            #         port=vector_postgres['port']
+            #     )
+            #     vt_cs = vector_db.cursor()
+            #
+            #     # vector 확장 존재 여부 확인 및 등록
+            #     sql = "SELECT EXISTS (SELECT 1 FROM pg_extension "
+            #     sql += "WHERE extname = 'vector')"
+            #     vt_cs.execute(sql)
+            #     vector_exists = vt_cs.fetchone()[0]
+            #     if not vector_exists:
+            #         logger.info("vector 확장 등록 시작")
+            #         sql2 = "CREATE EXTENSION IF NOT EXISTS vector"
+            #         vt_cs.execute(sql2)
+            #         vector_db.commit()
+            #         logger.info("vector 확장 등록 완료")
+            #
+            #     # 테이블 생성
+            #     create_table_sql = f'''CREATE TABLE public."{mail_sha_code}" (
+            #         "source" varchar(512) NULL,
+            #         "text" text NULL,
+            #         vector vector NULL,
+            #         id serial4 NOT NULL,
+            #         doc_id int4 NULL,
+            #         CONSTRAINT {mail_sha_code}_pk PRIMARY KEY (id)
+            #     );'''
+            #     vt_cs.execute(create_table_sql)
+            #     vector_db.commit()
+            #     vector_db.close()
+            #     logger.info(f"PGVector에 테이블 생성됨: {mail_sha_code}")
 
             # OpenSearch 추가 (선택사항)
             if not systems_status['opensearch']['exists']:
                 success_os, msg_os = create_opensearch_index(mail_sha_code)
                 if success_os:
-                    logger.info(f"OpenSearch에 인덱스 생성됨: {mail_sha_code}")
+                    msg = f"OpenSearch에 인덱스 생성됨: {mail_sha_code}"
+                    logger.info(msg)
                 else:
-                    logger.warning(f"OpenSearch 인덱스 생성 실패 (무시됨): {msg_os}")
+                    msg2 = f"OpenSearch 인덱스 생성 실패 (무시됨): {msg_os}"
+                    logger.warning(msg2)
 
             # Qdrant 추가 (선택사항)
             if not systems_status['qdrant']['exists']:
                 success_qd, msg_qd = create_qdrant_collection(mail_sha_code)
                 if success_qd:
-                    logger.info(f"Qdrant에 컬렉션 생성됨: {mail_sha_code}")
+                    msg3 = f"Qdrant에 컬렉션 생성됨: {mail_sha_code}"
+                    logger.info(msg3)
                 else:
-                    logger.warning(f"Qdrant 컬렉션 생성 실패 (무시됨): {msg_qd}")
+                    msg4 = f"Qdrant 컬렉션 생성 실패 (무시됨): {msg_qd}"
+                    logger.warning(msg4)
 
             return 0, "ok"  # 정상 추가됨
 

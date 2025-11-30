@@ -1,9 +1,11 @@
+// theprismdata@gmail.com
 import { Volume2, VolumeX } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { useSelector } from "react-redux";
 import FileDashboard from "../../components/dashboard/FileDashboard";
 import { getSessionList, sendMessage } from "../../services/chatService";
 import axios from "../../utils/axios_chatapi";
+import { useUpload } from "../../contexts/UploadContext";
 import ChatHistory from "./ChatHistory";
 import ChatMessage from "./ChatMessage";
 import LoadingMessage from "./LoadingMessage";
@@ -23,6 +25,7 @@ export default function ChatWindow() {
   const [selectedVoice, setSelectedVoice] = useState(null);
   // 스트리밍 항상 사용으로 설정 (useStreaming 상태 제거)
   const { user, token } = useSelector((state) => state.auth);
+  const { showUploadModal, setShowUploadModal } = useUpload();
 
   // 스트리밍 메시지 전송 함수 (컴포넌트 내부로 이동)
   const sendStreamingMessage = async (messageData) => {
@@ -552,6 +555,8 @@ export default function ChatWindow() {
           currentSessionId={sessionId}
           onToggleDashboard={handleToggleDashboard}
           showDashboard={showDashboard}
+          showUploadModal={showUploadModal}
+          setShowUploadModal={setShowUploadModal}
         />
       </div>
 
